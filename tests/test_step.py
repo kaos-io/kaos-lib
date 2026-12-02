@@ -31,6 +31,9 @@ def one_step_per_test(tmp_path, monkeypatch):
     monkeypatch.setattr(step, "RESULT_FILE", str(tmp_path / "work" / "output" / "kaos-result.json"))
     monkeypatch.setattr(sys, "exit", sys.exit)                # start() wraps both; put them back after the test
     monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    from kaos_lib import frameworks                            # no MLflow run of another test in this step's result
+    monkeypatch.setattr(frameworks, "_ended_runs", [])
+    monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: None)
     yield
     step.stop()
 
@@ -960,3 +963,61 @@ def test_the_tracker_token_file_is_watched_while_the_step_runs(tmp_path, monkeyp
     assert any(t.name == trackertoken.THREAD_NAME for t in threading.enumerate())
     step.stop()
     assert not any(t.name == trackertoken.THREAD_NAME for t in threading.enumerate())
+
+
+# ------------------------------------------------------------------------ the MLflow run of a step in its result (F-48)
+def test_the_result_names_the_mlflow_run_of_a_step_that_produced_only_a_dataset(monkeypatch, lake):
+    from kaos_lib import frameworks
+    monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: "ml-run-9")
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    step.input("raw")
+    fill("embeddings")
+    step.result(rows=1)
+    assert json.loads(result_file().read_text())["mlflow_run_id"] == "ml-run-9"
+
+
+def test_the_result_names_the_last_ended_mlflow_run_of_a_step_with_a_model(monkeypatch, lake):
+    from kaos_lib import frameworks
+    monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: None)
+    monkeypatch.setattr(frameworks, "_ended_runs", ["ml-run-1", "ml-run-2"])
+    begin(monkeypatch, lake.context("context-one-upstream"), lake.client())
+    step.input("labels")
+    fill("model")
+    step.result()
+    got = json.loads(result_file().read_text())
+    assert got["mlflow_run_id"] == "ml-run-2"
+    assert lake.commit_meta("outputs-hera-demo", got["writes"][0]["commit"])[1]["mlflow_run_id"] == "ml-run-2"
+
+
+def test_a_step_that_produces_nothing_still_names_its_mlflow_run(monkeypatch, lake):
+    from kaos_lib import frameworks
+    monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: "ml-run-3")
+    context = lake.context("context-no-upstream")
+    context["produces"] = []
+    begin(monkeypatch, context, lake.client())
+    step.result()
+    assert json.loads(result_file().read_text())["mlflow_run_id"] == "ml-run-3"
+
+
+def test_a_step_without_an_mlflow_run_has_no_mlflow_run_id_in_its_result(monkeypatch, lake):
+    from kaos_lib import frameworks
+    monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: None)
+    monkeypatch.setattr(frameworks, "_ended_runs", [])
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    step.input("raw")
+    fill("embeddings")
+    step.result(rows=1)
+    assert "mlflow_run_id" not in json.loads(result_file().read_text())
+
+
+def test_a_step_that_cannot_ask_mlflow_for_its_run_still_succeeds(monkeypatch, lake):
+    from kaos_lib import frameworks
+
+    def boom():
+        raise RuntimeError("tracker gone")
+    monkeypatch.setattr(frameworks, "_mlflow_run_id", boom)
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    step.input("raw")
+    fill("embeddings")
+    step.result(rows=1)
+    assert json.loads(result_file().read_text())["status"] == "ok"
