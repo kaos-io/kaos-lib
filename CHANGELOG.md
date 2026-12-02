@@ -10,6 +10,13 @@ PRD novelcore/kaos#1911 F-02: one step contract. **Breaking: no app is moved; ev
 template.** Nothing in kaos-lib converts an old app.
 
 ### Added
+- PRD novelcore/kaos#2649 F-32, F-48 (internal, nothing to change in your code): every version a step saves (dataset, model or artifact)
+  has `kaos.files` (how many files it holds) and `kaos.bytes` (their total size) on its commit, as decimal text, counted over the whole
+  version, also when files were copied from an earlier version and not uploaded. The result of a step that logged to MLflow has
+  `"mlflow_run_id"` (any step, also one that saves a dataset or nothing), and the same id is the only content of the file
+  `mlflow_run_id` beside `kaos-result.json`, for the platform to show it as the step's output `mlflow_run_id`. A step without an MLflow
+  run has neither the key nor the file, and an id that cannot be read never fails a step. An app made before this release gets the
+  output when its pipeline is rendered again with a platform release that offers it; until then it works as before.
 - The tracker's bearer can come from a file (PRD novelcore/kaos#1911 D-76): when `MLFLOW_TRACKING_TOKEN_FILE` names a
   readable file, `kaos_lib.mlflow` sends its content, read again for every call of its own, and keeps
   `MLFLOW_TRACKING_TOKEN` equal to it (for code that uses the `mlflow` client directly; a thread checks the file every

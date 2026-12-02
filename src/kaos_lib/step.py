@@ -50,6 +50,7 @@ SKIP_REASON_MAX = 300               # characters of the reason of step.skip()
 KINDS = ("ingest", "transform", "train", "evaluate", "publish", "control")
 WORK = "/work"                      # the step's working folder
 RESULT_FILE = "/work/output/kaos-result.json"
+MLFLOW_RUN_FILE = "mlflow_run_id"      # beside the result: the one value the workflow turns into the output parameter
 RESERVED_PREFIX = "kaos-"
 RESERVED_FOLDER = ".kaos"                   # the folder at the root of a dataset that the platform keeps for itself
 NAME_MAX = 40
@@ -295,6 +296,7 @@ class _Running:
         self.pid = os.getpid()
         self.undo = None             # sys.exit, sys.excepthook and atexit.register as they were
         self.late = []               # the exit handlers registered after start()
+        self.mlflow_run = None       # the step's MLflow run id, taken once when the step ends
         self.quit = None             # the exit code of the last sys.exit of the main thread
         self.raised = False          # an exception reached the top
         self._client = None
@@ -663,10 +665,8 @@ def _seal(run: _Running, produce: Produce) -> writer.Sealed:
                                             for axis, v in step.matrix.values.items()}})
     if not dataset:       # what the model panel and the outputs repository have always had on a commit
         meta.update(app=step.app, experiment=step.experiment, run=step.run, kind=produce.name)
-        frameworks = sys.modules.get("kaos_lib.frameworks")      # only a step that used MLflow has a run
-        mlflow_run = frameworks.mlflow_run_id() if frameworks is not None else None
-        if mlflow_run:                                            # the model panel links the commit to it
-            meta["mlflow_run_id"] = mlflow_run
+        if run.mlflow_run:                                        # the model panel links the commit to it
+            meta["mlflow_run_id"] = run.mlflow_run
     return writer.seal(
         run.client, produce.repo, run.outputs[produce.name], name=produce.name,
         prefix="" if dataset else _item_prefix(run_prefix(step.experiment, step.run, produce.name), item),
@@ -710,9 +710,35 @@ def _save(run: _Running) -> list:
 
 
 # ------------------------------------------------------------------------------------------------------- result
-def _result(values: dict, writes: list) -> dict:
-    return {"version": VERSION, "status": "ok", "values": values,
+def _result(values: dict, writes: list, mlflow_run: Optional[str] = None) -> dict:
+    body = {"version": VERSION, "status": "ok", "values": values,
             "reads": [r.as_dict() for r in lock.current().reads], "writes": [w.as_dict() for w in writes]}
+    if mlflow_run:                  # only when the step used MLflow: a result without one is what it always was
+        body["mlflow_run_id"] = mlflow_run
+    return body
+
+
+def _mlflow_run() -> Optional[str]:
+    """The step's MLflow run id (the active run, else the last one it ended), or None. Never fails the step."""
+    frameworks = sys.modules.get("kaos_lib.frameworks")          # only a step that used MLflow has a run
+    try:
+        return (frameworks.mlflow_run_id() if frameworks is not None else None) or None
+    except Exception as exc:  # noqa: BLE001 - an id that cannot be read is an id that is not there
+        print(f"WARNING: the MLflow run of this step could not be read ({exc.__class__.__name__}: {exc}).",
+              file=sys.stderr, flush=True)
+        return None
+
+
+def _hand_on_mlflow_run(target: pathlib.Path, mlflow_run: Optional[str]) -> None:
+    """The run id as the only content of ``mlflow_run_id`` beside the result file, so that the workflow can offer it as
+    the output parameter ``mlflow_run_id`` (``valueFrom.path`` with an empty default). No run, no file."""
+    file = target.with_name(MLFLOW_RUN_FILE)
+    if not mlflow_run:
+        file.unlink(missing_ok=True)
+        return
+    partial = file.with_name(file.name + ".part")
+    partial.write_text(mlflow_run, encoding="ascii", errors="replace")
+    os.replace(partial, file)
 
 
 def _max_item_values(items: int) -> int:
@@ -780,13 +806,15 @@ def result(**values) -> None:
     problems = [p for produce in produces for p in _problems(run, produce)]
     if problems:
         _fail("\n".join(problems))
-    _sized(_result(values, [lock.Write(p.name, p.type, p.repo, "0" * 64) for p in produces]))   # before any save
+    run.mlflow_run = _mlflow_run()                  # for every step, whatever it produces
+    _sized(_result(values, [lock.Write(p.name, p.type, p.repo, "0" * 64) for p in produces], run.mlflow_run))
     for write in _save(run):
         lock.current().wrote(write)
-    text = _sized(_result(values, lock.current().writes))
+    text = _sized(_result(values, lock.current().writes, run.mlflow_run))
     _ledger_on_mlflow()
     target = _work(RESULT_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _hand_on_mlflow_run(target, run.mlflow_run)
     partial = target.with_name(target.name + ".part")
     partial.write_text(text, encoding="ascii")
     os.replace(partial, target)
