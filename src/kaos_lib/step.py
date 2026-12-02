@@ -50,7 +50,6 @@ SKIP_REASON_MAX = 300               # characters of the reason of step.skip()
 KINDS = ("ingest", "transform", "train", "evaluate", "publish", "control")
 WORK = "/work"                      # the step's working folder
 RESULT_FILE = "/work/output/kaos-result.json"
-MLFLOW_RUN_FILE = "mlflow_run_id"      # beside the result: the one value the workflow turns into the output parameter
 RESERVED_PREFIX = "kaos-"
 RESERVED_FOLDER = ".kaos"                   # the folder at the root of a dataset that the platform keeps for itself
 NAME_MAX = 40
@@ -729,18 +728,6 @@ def _mlflow_run() -> Optional[str]:
         return None
 
 
-def _hand_on_mlflow_run(target: pathlib.Path, mlflow_run: Optional[str]) -> None:
-    """The run id as the only content of ``mlflow_run_id`` beside the result file, so that the workflow can offer it as
-    the output parameter ``mlflow_run_id`` (``valueFrom.path`` with an empty default). No run, no file."""
-    file = target.with_name(MLFLOW_RUN_FILE)
-    if not mlflow_run:
-        file.unlink(missing_ok=True)
-        return
-    partial = file.with_name(file.name + ".part")
-    partial.write_text(mlflow_run, encoding="ascii", errors="replace")
-    os.replace(partial, file)
-
-
 def _max_item_values(items: int) -> int:
     """What the ``values`` of one item's result may cost: its share of ``MATRIX_VALUES_CAP``, never more than a
     result."""
@@ -814,7 +801,6 @@ def result(**values) -> None:
     _ledger_on_mlflow()
     target = _work(RESULT_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
-    _hand_on_mlflow_run(target, run.mlflow_run)
     partial = target.with_name(target.name + ".part")
     partial.write_text(text, encoding="ascii")
     os.replace(partial, target)

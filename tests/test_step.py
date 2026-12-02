@@ -999,7 +999,7 @@ def test_a_step_that_produces_nothing_still_names_its_mlflow_run(monkeypatch, la
     assert json.loads(result_file().read_text())["mlflow_run_id"] == "ml-run-3"
 
 
-def test_a_step_without_an_mlflow_run_has_no_mlflow_run_id_in_its_result_and_no_file_for_the_workflow(monkeypatch, lake):
+def test_a_step_without_an_mlflow_run_has_no_mlflow_run_id_in_its_result(monkeypatch, lake):
     from kaos_lib import frameworks
     monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: None)
     monkeypatch.setattr(frameworks, "_ended_runs", [])
@@ -1008,18 +1008,6 @@ def test_a_step_without_an_mlflow_run_has_no_mlflow_run_id_in_its_result_and_no_
     fill("embeddings")
     step.result(rows=1)
     assert "mlflow_run_id" not in json.loads(result_file().read_text())
-    assert not (result_file().parent / step.MLFLOW_RUN_FILE).exists()
-    assert step.MLFLOW_RUN_FILE == "mlflow_run_id"
-
-
-def test_the_workflow_reads_the_mlflow_run_from_a_small_file_beside_the_result(monkeypatch, lake):
-    from kaos_lib import frameworks
-    monkeypatch.setattr(frameworks, "_mlflow_run_id", lambda: "ml-run-5")
-    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
-    step.input("raw")
-    fill("embeddings")
-    step.result(rows=1)
-    assert (result_file().parent / "mlflow_run_id").read_text() == "ml-run-5"
 
 
 def test_a_step_that_cannot_ask_mlflow_for_its_run_still_succeeds(monkeypatch, lake):
