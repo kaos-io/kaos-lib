@@ -219,8 +219,12 @@ def seal(client: LakeFS, repo: str, folder: pathlib.Path, *, name: str, prefix: 
         raise StepError(f"{repo} does not exist. The platform creates the dataset or the outputs of an app when "
                         "its pipeline declares them in produces=[...]; it is there shortly after that change is "
                         "merged.") from None
+    files = {path: (size, md5) for path, (_, size, md5) in local.items()}
+    # The totals of the whole version (every file of the folder, whether uploaded now, copied from an earlier version
+    # or already there), as decimal text: what the console shows without listing the version.
+    meta = {**(meta or {}), "kaos.files": str(len(files)), "kaos.bytes": str(sum(size for size, _ in files.values()))}
     s = Sealed(client, repo, name, pathlib.Path(folder), prefix, branch, tag_prefix, message, meta, head, head,
-               files={path: (size, md5) for path, (_, size, md5) in local.items()})
+               files=files)
     if tag_prefix and (earlier := _earlier(s)):
         s.commit, s.tag = earlier["commit_id"], earlier["id"]
         return s

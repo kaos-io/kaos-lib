@@ -738,3 +738,46 @@ def test_a_step_cannot_promote_a_dataset(lake, client, tmp_path):
         writer.promote(s)
     assert lake.tree(REPO, "main") == {}
     writer.discard(s)
+
+
+# ------------------------------------------------------------------------- totals of the whole saved version (F-32)
+def total_meta(lake, commit, repo=REPO):
+    meta = lake.commit_meta(repo, commit)[1]
+    return meta.get("kaos.files"), meta.get("kaos.bytes")
+
+
+def test_a_sealed_commit_carries_the_file_count_and_byte_total_as_decimal_text(lake, client, tmp_path):
+    c = save(client, folder(tmp_path, ONE))
+    assert total_meta(lake, c) == ("3", str(len(b"one") + len(b"two") + len(b"three")))
+
+
+def test_the_totals_of_a_reused_version_are_those_of_the_whole_version_not_of_the_upload(small_files_count, lake, client, tmp_path):
+    a = save(client, folder(tmp_path, ONE), run="run-a")
+    lake.writes.clear()
+    b = save(client, folder(tmp_path, ONE, "second"), run="run-b")
+    assert uploads(lake) == []                                   # everything was copied, nothing uploaded
+    assert total_meta(lake, b) == total_meta(lake, a) == ("3", "11")
+
+
+def test_the_totals_of_a_version_that_uploaded_one_file_and_copied_the_rest_count_every_file(small_files_count, lake, client, tmp_path):
+    save(client, folder(tmp_path, ONE), run="run-a")
+    save(client, folder(tmp_path, ONE, "second"), run="run-b")
+    lake.writes.clear()
+    c = save(client, folder(tmp_path, {**ONE, "a/2.bin": b"two, changed"}, "third"), run="run-c")
+    assert uploads(lake) == ["a/2.bin"]
+    assert total_meta(lake, c) == ("3", str(3 + len(b"two, changed") + 5))
+
+
+def test_a_model_or_artifact_below_a_prefix_counts_its_own_files_and_the_merge_keeps_the_totals(lake, client, tmp_path):
+    lake.add_repo("outputs-x", metadata={"kaos.kind": "outputs"})
+    s = sealed(client, folder(tmp_path, ONE), repo="outputs-x", prefix="model/e/r/", dataset=False)
+    merged = writer.promote(s)
+    assert total_meta(lake, s.commit, "outputs-x") == ("3", "11")
+    assert total_meta(lake, merged, "outputs-x") == ("3", "11")
+
+
+def test_an_empty_totals_key_set_by_the_caller_is_replaced_by_the_real_totals(lake, client, tmp_path):
+    s = writer.seal(client, REPO, folder(tmp_path, ONE), name="clean", branch=writer.run_branch("r", "prepare", "clean"),
+                    tag_prefix=writer.keep_prefix("r", "prepare"), message="m",
+                    meta={"kaos.run": "r", "kaos.step": "prepare", "kaos.files": "99"})
+    assert total_meta(lake, s.commit) == ("3", "11")
