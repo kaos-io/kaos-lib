@@ -40,7 +40,7 @@ class Model:
         version = None
         if registered_model_name is not None:
             version = registry._register_model("models:/m-1", registered_model_name).version
-        return ModelInfo("runs:/%s/%s" % (run_id, artifact_path), run_id, version)
+        return ModelInfo("models:/m-%s" % run_id, run_id, version)   # MLflow 3: a logged model is models:/m-<id>
 ''',
     "mlflow/flavor.py": '''
 from mlflow.tracking.artifact_utils import _download_artifact_from_uri
@@ -83,8 +83,8 @@ def reads():
 
 def test_a_logged_model_is_written_under_its_uri(mlflow):
     info = mlflow.log_model("model")
-    assert info.model_uri == "runs:/run-1/model"                      # what MLflow returns is untouched
-    assert writes() == [{"name": "runs:/run-1/model", "type": "model", "repo": "mlflow", "commit": "run-1"}]
+    assert info.model_uri == "models:/m-run-1"                        # what MLflow returns is untouched
+    assert writes() == [{"name": "models:/m-run-1", "type": "model", "repo": "mlflow", "commit": "run-1"}]
     assert reads() == []
 
 
