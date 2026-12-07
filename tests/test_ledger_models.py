@@ -20,6 +20,8 @@ FAKE_MLFLOW = {
 class ModelVersion:
     def __init__(self, name, version): self.name, self.version = name, version
 def _register_model(model_uri, name, await_registration_for=300, *, tags=None):
+    if name == "bad":
+        raise RuntimeError("registry down")
     return ModelVersion(name, 3)
 def register_model(model_uri, name):
     return _register_model(model_uri, name)
@@ -95,6 +97,12 @@ def test_a_registered_model_is_written_as_models_name_version_once(mlflow):
     assert writes() == [{"name": "models:/churn/3", "type": "model", "repo": "mlflow", "commit": "3"}]
 
 
+def test_a_failed_registration_adds_nothing_and_still_raises(mlflow):
+    with pytest.raises(RuntimeError, match="registry down"):
+        mlflow.log_model("model", registered_model_name="bad")
+    assert writes() == []
+
+
 def test_register_model_called_directly_is_written(mlflow):
     importlib.import_module("mlflow.tracking._model_registry.fluent").register_model("runs:/r/m", "fraud")
     assert [w["name"] for w in writes()] == ["models:/fraud/3"]
@@ -112,6 +120,11 @@ def test_loading_a_registered_model_is_a_read(mlflow):
 def test_loading_something_else_is_no_read(mlflow):
     mlflow.load_model("runs:/run-1/model")
     assert reads() == []
+
+
+def test_latest_records_latest_not_a_version(mlflow):
+    mlflow.load_model("models:/churn/latest")
+    assert reads()[0]["name"] == "models:/churn/latest" and reads()[0]["commit"] == "latest"
 
 
 def test_a_model_loaded_through_an_alias_keeps_the_uri_it_was_asked_by(mlflow):

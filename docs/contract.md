@@ -107,6 +107,8 @@ reads no environment variable. Every failure is a `StepError` with a message tha
 `step.check`. If one fails, nothing is saved. [What a run writes](data-writes.md#what-is-saved-and-when) says what a step
 that fails half-way can leave behind.
 
+A model your code logs, registers or loads through MLflow is added to `writes` (logged, registered) or `reads` (loaded `models:/...`) by itself; your code calls nothing, and a step without MLflow has the same result as before. The entry shape, and what `models:/x/latest` records, are in [Models in MLflow](data-writes.md#models-in-mlflow).
+
 ## The run form
 
 Every field of the run form is made by you or by the platform, and every value is set by the person who starts the run.

@@ -29,7 +29,7 @@ python -m pytest step_tests
 
 - `run.result["values"]`: what the step handed to the next one.
 - `run.output("name")`: the folder the step wrote. List it, read a file.
-- `run.result["reads"]` and `run.result["writes"]`: what the step recorded as read and written.
+- `run.result["reads"]` and `run.result["writes"]`: what the step recorded as read and written. A model the step logs, registers or loads through MLflow is there too, with `repo` `"mlflow"` ([Models in MLflow](data-writes.md#models-in-mlflow)).
 
 A step that breaks a rule raises `kaos_lib.errors.StepError`; assert it with `pytest.raises`. A step that ends without
 `step.result()` fails the test run with exit code 1, as it would on the platform.

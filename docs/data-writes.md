@@ -152,4 +152,25 @@ The names you give are the names in `produces=` ([the rules for names](contract.
 registered model that a step creates is named `<app>` or `<app>.<something>`, with the name of the app first: the platform
 accepts a step's writes to the project's MLflow only under the names of its own app.
 
+## Models in MLflow
+
+A model your step logs, registers or loads through MLflow is named in the step's result, with no change to your code
+(kaos-lib attaches to MLflow when a step imports it). The entries only add to `reads` and `writes`:
+
+| what the step does | entry | `name` | `type` | `repo` | `commit` |
+|---|---|---|---|---|---|
+| logs a model (`log_model` of any flavor) | in `writes` | the model URI MLflow returns (`models:/m-<id>` in MLflow 3) | `model` | `mlflow` | the id of the MLflow run, else of the model |
+| registers a model (`mlflow.register_model`, or `registered_model_name=` on `log_model`) | in `writes` | `models:/<name>/<version>` | `model` | `mlflow` | the version |
+| loads a registered model (`load_model("models:/...")` of any flavor) | in `reads` | the URI it asked for | | `mlflow` (the `ref` is the URI too) | the version in the URI |
+
+- A model that is logged and registered in one call is written once, as `models:/<name>/<version>`.
+- A registration that fails (MLflow raises) adds nothing, and the error reaches your code as it does without kaos-lib.
+  A model whose logging fails adds nothing either.
+- `models:/x/latest`, an alias (`models:/x@champion`) or a stage names no one version. The read keeps the URI as asked
+  and its `commit` is the last part of it (`latest`, or the whole URI for an alias): it does not say which version was
+  loaded. Load `models:/x/<version>` when a run must record the exact version.
+- Only `models:/` URIs are reads. Loading `runs:/...` or any other artifact adds nothing.
+- These entries are not datasets: they are not in `produces=`, have no `kaos_lib.data.*` tag on the MLflow run, and a step
+  without MLflow has no such entry.
+
 Next: [What is kept, and for how long](data-retention.md).
