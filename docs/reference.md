@@ -34,7 +34,7 @@ It yields a run: `run.result` (what the step handed on, or `None`) and `run.outp
 
 `{"version": 1, "status": "ok", "values": {...}, "reads": [...], "writes": [...]}`. A step that ended itself with `step.skip(reason)` has `{"version": 1, "status": "skipped", "reason": "..."}` instead. `reads` names every declared input,
 opened or not, and each dataset of an earlier step that the step read: `name`, `repo`, `ref`, `commit`. `writes` names
-every output: `name`, `type`, `repo`, `commit`. When the step logged to MLflow, the result also has `"mlflow_run_id"`, the id of its MLflow run (the active run, else the last one it ended); without a run the key is not there.
+every output: `name`, `type`, `repo`, `commit`. When the step logged to MLflow, the result also has `"mlflow_run_id"`, the id of its MLflow run (the active run, else the last one it ended); without a run the key is not there. A step that logs, registers or loads a model through MLflow also has an entry for it in `writes` or `reads`, with `repo` `"mlflow"`: see [Models in MLflow](data-writes.md#models-in-mlflow). A step that does not use MLflow has the result it always had.
 
 ## `pipeline.py`
 

@@ -10,6 +10,10 @@ PRD novelcore/kaos#1911 F-02: one step contract. **Breaking: no app is moved; ev
 template.** Nothing in kaos-lib converts an old app.
 
 ### Added
+- PRD novelcore/kaos#2777 AC-26 (internal, nothing to change in your code): the result of a step that logs, registers or loads a model
+  through MLflow names it. A model it logs is in `writes` under its model URI (`models:/m-<id>` in MLflow 3); one it registers, as
+  `models:/<name>/<version>`; a registered model it loads (`models:/...`) is in `reads`. These entries have `"type": "model"` (writes) and
+  `"repo": "mlflow"`; they only add entries, and a step without MLflow has the result it always had.
 - PRD novelcore/kaos#2649 F-32, F-48 (internal, nothing to change in your code): every version a step saves (dataset, model or artifact)
   has `kaos.files` (how many files it holds) and `kaos.bytes` (their total size) on its commit, as decimal text, counted over the whole
   version, also when files were copied from an earlier version and not uploaded. The result of a step that logged to MLflow has

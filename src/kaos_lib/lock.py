@@ -46,6 +46,7 @@ ENV = "KAOS_LIB_LOCK"
 RUN_ID_ENV = "MLFLOW_RUN_ID"
 WRITE_TYPES = ("model", "artifact", "dataset")
 DATASET_PREFIX = "dataset-"
+MLFLOW_REPO = "mlflow"             # the "repo" of a model entry: a model of the project's MLflow, not a dataset repository
 
 
 # Inside strings: braces (the platform would read "{{...}}" as a template), the dollar sign (Kubernetes expands
@@ -262,6 +263,8 @@ class DataLock:
         commits: dict = {}
         owners: dict = {}
         for r in self.reads:
+            if r.repo == MLFLOW_REPO:        # a model the step loaded: not data, and no tag of its own
+                continue
             commits.setdefault(r.repo, [])
             if r.commit not in commits[r.repo]:
                 commits[r.repo].append(r.commit)
