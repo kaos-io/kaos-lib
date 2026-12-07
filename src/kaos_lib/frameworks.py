@@ -380,6 +380,76 @@ def _patch_mlflow_fluent(module) -> None:
         top.end_run = end_run
 
 
+# ------------------------------------------------------------------------------------- models in the ledger
+
+def _model_write(name: str, commit: str) -> None:
+    """A model the step logged or registered: ``writes`` gets ``{name: <model URI>, type: model, repo: mlflow}``."""
+    from . import lock
+    lock.current().wrote(lock.Write(name, "model", lock.MLFLOW_REPO, commit))
+
+
+def _model_read(uri: str) -> None:
+    """A registered model the step loaded: ``reads`` gets ``{name: <model URI>, repo: mlflow, ref: <URI>}``."""
+    from . import lock
+    tail = uri.rstrip("/").rsplit("/", 1)[-1]
+    lock.current().record(lock.MLFLOW_REPO, uri, tail if "/" in uri[len("models:/"):] else uri, None, uri)
+
+
+def _patch_mlflow_registry(module) -> None:
+    """A model the step registers (``mlflow.register_model``, ``registered_model_name=`` of any ``log_model``) is
+    written as ``models:/<name>/<version>``. Never changes what MLflow returns or raises."""
+    original = module._register_model
+
+    @functools.wraps(original)
+    def _register_model(*args, **kwargs):
+        version = original(*args, **kwargs)
+        try:
+            _model_write("models:/%s/%s" % (version.name, version.version), str(version.version))
+        except Exception as exc:                # the model is registered whatever happens here
+            _warn("MLflow (registered model in the ledger)", exc)
+        return version
+
+    module._register_model = _register_model
+
+
+def _patch_mlflow_model(module) -> None:
+    """A model the step logs without registering it (``log_model`` of any flavor) is written under its model URI."""
+    original = module.Model.__dict__["log"].__func__
+
+    @functools.wraps(original)
+    def log(cls, *args, **kwargs):
+        info = original(cls, *args, **kwargs)
+        try:
+            uri = getattr(info, "model_uri", None)
+            if uri and not getattr(info, "registered_model_version", None):      # a registered one is written by the registry hook
+                _model_write(uri, getattr(info, "run_id", None) or getattr(info, "model_id", None) or uri)
+        except Exception as exc:
+            _warn("MLflow (logged model in the ledger)", exc)
+        return info
+
+    module.Model.log = classmethod(log)
+
+
+def _patch_mlflow_download(module) -> None:
+    """A registered model the step loads (``models:/...`` through any flavor's ``load_model``) is read."""
+    original = module._download_artifact_from_uri
+
+    @functools.wraps(original)
+    def download(artifact_uri, *args, **kwargs):
+        path = original(artifact_uri, *args, **kwargs)
+        try:
+            if isinstance(artifact_uri, str) and artifact_uri.startswith("models:/"):
+                _model_read(artifact_uri)
+        except Exception as exc:
+            _warn("MLflow (loaded model in the ledger)", exc)
+        return path
+
+    module._download_artifact_from_uri = download
+    for name, other in list(sys.modules.items()):  # flavors imported before this hook bound the plain function
+        if name.startswith("mlflow.") and getattr(other, "_download_artifact_from_uri", None) is original:
+            other._download_artifact_from_uri = download
+
+
 # ------------------------------------------------------------------------------------------------ import hook
 
 WATCHED: Dict[str, Callable] = {
@@ -389,6 +459,9 @@ WATCHED: Dict[str, Callable] = {
     "transformers.trainer": _patch_transformers,
     "mlflow.tracking.client": _patch_mlflow_client,
     "mlflow.tracking.fluent": _patch_mlflow_fluent,
+    "mlflow.tracking._model_registry.fluent": _patch_mlflow_registry,
+    "mlflow.models.model": _patch_mlflow_model,
+    "mlflow.tracking.artifact_utils": _patch_mlflow_download,
 }
 
 
