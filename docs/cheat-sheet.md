@@ -24,7 +24,7 @@ The six values of `kind=`, side by side. [Step types](step-types.md) helps you p
 |---|---|---|
 | `name` | the step's name and its folder `steps/<name>`: lowercase letters, digits, hyphens, at most 40 | [Must and can](contract.md#what-you-write) |
 | `kind=` | required: `ingest`, `transform`, `train`, `evaluate`, `publish` or `control`; each has a contract | [Step types](step-types.md) |
-| `reads=` | the `config/` sections the step gets in `step.start().params` | [Settings](settings.md) |
+| `reads=` | the `config/` sections the step gets in `step.start().params`; it also decides on which step page the console shows the setting | [Settings](settings.md) |
 | `inputs=` | top-level `config/` values that hold a dataset reference; read with `step.input` | [Read data](read-data.md) |
 | `needs=` | the steps that run before this one: their results and what they made | [Pass things on](pass-things-on.md) |
 | `produces=` | what the step makes: `dataset("n")`, `model("n")`, `artifact("n")` | [Reference](data-writes.md#what-a-step-writes) |

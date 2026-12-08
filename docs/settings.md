@@ -36,6 +36,12 @@ in `step.start().params`:
 --8<-- "examples/first-pipeline/template/steps/prepare/app/entry.py:9:9"
 ```
 
+`reads=` also decides on which step page the console shows a setting. Each field of a section is listed with every step
+whose `reads=` names that section (or the part of it before a dot, as in `reads=["train.qat"]`), and shown on the page
+of each of those steps. You write nothing more: a pipeline gets it on its next CI build. A section no step names in
+`reads=` has no step page, so the field is only on the main form; the platform does not guess from the name of the
+field.
+
 ## Add a setting
 
 Let `hello-world` start its report with a word you choose on the form. Four places change:
