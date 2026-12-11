@@ -90,6 +90,9 @@ def scopes_for(audience_project_id: Optional[str]) -> str:
         # names the Zitadel PROJECT id as the expected audience. Without this
         # scope the token is minted but lakeFS rejects it.
         scopes.append(f"urn:zitadel:iam:org:project:id:{audience_project_id}:aud")
+        # Project MLflow reads the token's `groups` claim (and refuses a human with no allowed
+        # group). Zitadel adds `groups` only when this scope is requested.
+        scopes.append("urn:zitadel:iam:org:projects:roles")
     return " ".join(scopes)
 
 
