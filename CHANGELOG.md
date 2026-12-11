@@ -10,6 +10,9 @@ PRD novelcore/kaos#1911 F-02: one step contract. **Breaking: no app is moved; ev
 template.** Nothing in kaos-lib converts an old app.
 
 ### Added
+- `kaosctl login` also asks for the role claims (`urn:zitadel:iam:org:projects:roles`) when it signs you in for the
+  project's MLflow, so your token carries your groups; project MLflow refuses a token without an allowed group (PRD novelcore/kaos#2649 AC-42).
+  Sign in again with `kaosctl login` after you update.
 - PRD novelcore/kaos#2777 AC-26 (internal, nothing to change in your code): the result of a step that logs, registers or loads a model
   through MLflow names it. A model it logs is in `writes` under its model URI (`models:/m-<id>` in MLflow 3); one it registers, as
   `models:/<name>/<version>`; a registered model it loads (`models:/...`) is in `reads`. These entries have `"type": "model"` (writes) and
