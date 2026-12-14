@@ -252,7 +252,7 @@ What a run keeps and removes, and when, is in [What is kept, and for how long](d
 | Edit files of an input | `step.input("x", writable=True)` | [Reference](reference.md#step-api-kaos_libstep) |
 | Use a scratch folder that is never saved | `step.workdir()` | [Cheat sheet](cheat-sheet.md) |
 | Ask for a GPU | `gpu=True` | [Bigger machines](bigger-machines.md) |
-| Set the time of a step | nothing: the platform sets it | [Long jobs](long-jobs.md#nothing-to-set) |
+| Set the time of an HPC step | the run form, not `pipeline.py` | [Long jobs](long-jobs.md#nothing-to-set) |
 | Continue after an interruption | `checkpoint.load/save` | [Long jobs](long-jobs.md) |
 | End a GPU step that sits idle sooner or later | `idle_timeout=` | [Reference](reference.md#pipelinepy) |
 | Run a step many times, once for each combination of values | see [Sweeps](sweeps.md) | [Sweeps](sweeps.md) |

@@ -80,7 +80,7 @@ Each refusal is one sentence, and the run does not start.
 | `step 's' is not the step run 'r' ran: ...` or `step 's' is not in run 'r'...` | the pipeline changed after that run: start from step `s` |
 | `input 'x': step s is not run again and read ... in run 'r', but the form now names ...` | set the input back, or leave its version out, or start from step `s` |
 | `output 'x' of step 's' (run 'r') is no longer there: ...` | start from step `s`, which makes it again |
-| `promote-x is true, but the dataset x was made by step s of run r, which this run does not run again...` | a run moves `latest` only for what it made: promote it from run `r`, or start from step `s` |
+| `promote-x is true, but the dataset x was made by step s of run r, which this run does not run again...` | a run moves `latest` only for what it made: turn `promote-x` off for this run, or start the run from step `s` so it makes a new version of `x` and promotes that |
 
 ## Which run to name
 
