@@ -50,7 +50,7 @@ On the platform's own machines, always. The run form offers a `publish` step no 
 
 `step.input("model")` is the model `train` wrote. `step.result(delivered=name)` is the whole record of the delivery.
 
-## Recipe: train, evaluate, register a model with MLflow
+### Recipe: train, evaluate, register a model with MLflow
 
 Three steps: `train` logs the model, `evaluate` scores it, and `register` (a `publish` step) registers it in the
 project's MLflow only when the score passed. kaos-lib has no register call of its own: use MLflow's, under a name that
