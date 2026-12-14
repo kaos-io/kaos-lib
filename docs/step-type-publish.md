@@ -57,6 +57,8 @@ project's MLflow only when the score passed. kaos-lib has no register call of it
 starts with your app's name. kaos-lib notes the registered version in the step's `writes` ([Models in MLflow](data-writes.md#models-in-mlflow)).
 
 ```python title="pipeline.py"
+from kubecore.authoring import model, step  # provided by the platform
+
 train = step("train", kind="train", produces=[model("model")])
 evaluate = step("evaluate", kind="evaluate", needs=[train])
 register = step("register", kind="publish", needs=[train, evaluate], when="evaluate.passed == true")

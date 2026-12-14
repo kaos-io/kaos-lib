@@ -18,8 +18,8 @@ runs. Leave it empty to take the longest time your project allows, or write a sh
 
 The limit is the whole time of the step on HPC (Slurm), over all its jobs. One job runs at most as long as its lane
 allows. A step that saves progress ([page 8](long-jobs.md)) is continued in new jobs until the limit is used, and then
-it ends with "it reached the platform's cap of ...". A step that saved nothing ends when its first job ends, and the
-message says it ran without saving progress. Saving progress does not get a step past a limit that is too short: set a
+it ends with "it reached the platform's cap of ...". A step that saved nothing ends when its first job ends: the
+message says it ran without saving progress, or that it reached the cap when that job used the whole limit. Saving progress does not get a step past a limit that is too short: set a
 longer limit.
 [Long jobs](long-jobs.md#how-a-step-can-end) says how a step can end.
 
