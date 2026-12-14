@@ -13,12 +13,33 @@ A step does not name a queue or a quality of service. The platform chooses them.
 
 ## The time of a step
 
-You set no time limit. The platform chooses the time of a job on the site, and a step that saves progress
-([page 8](long-jobs.md)) is continued when a job ends. [Long jobs](long-jobs.md#how-a-step-can-end) says how a step can end.
+The time limit is not in `pipeline.py`. You set it on the run form, for each HPC (Slurm) step, under where the step
+runs. Leave it empty to take the longest time your project allows, or write a shorter one (`90`, `90m` or `2h`).
+
+When a step reaches its limit, a step that saves progress ([page 8](long-jobs.md)) is continued in a new job. A step
+that saved none fails, and the message says it ran out of time without saving progress. A limit that is too short
+for your step is the usual cause: set a longer one, or make the step save progress.
+[Long jobs](long-jobs.md#how-a-step-can-end) says how a step can end.
 
 ```python title="pipeline.py" hl_lines="24"
 --8<-- "examples/first-pipeline/hpc/pipeline.py"
 ```
+
+## Lanes
+
+A lane is a queue on the HPC site, with its own longest time and its own number of jobs per user. The run form
+offers the lanes your project may use next to each HPC (Slurm) step, and `Auto` is the default. The names are the
+site's, so look at the run form for yours. At the site we use, `test` and `dev` are short lanes for trying a step
+quickly, and `default` is the long lane.
+
+- A lane holds only so many of your jobs at once: the short `test` and `dev` lanes take one job each. A job that
+  finds its lane full does not wait for it. It runs under `Auto`.
+- The same happens when the site refuses the lane or a reservation of it ended: the step runs under `Auto` and the
+  step's log names the lane it got.
+- A lane your project may not use is refused with a message that names the rule. So is a time limit longer than the
+  lane allows.
+
+Use a short lane with a short time limit for a test run, and keep the long lane for the real one.
 
 ## What differs on HPC (Slurm)
 

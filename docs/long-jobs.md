@@ -59,8 +59,8 @@ the hooks off.
 
 ## Nothing to set
 
-You set no time limit and no checkpoint interval, in `pipeline.py` or anywhere else. The platform chooses the time
-of a step, and finds out by itself whether the step saves progress: a step that does is continued after it was
+You set no time limit and no checkpoint interval in `pipeline.py`. The time limit of an HPC (Slurm) step is a field of
+the run form ([the time of a step](hpc.md#the-time-of-a-step)). The platform finds out by itself whether the step saves progress: a step that does is continued after it was
 cut, a step that does not is run again from the start. `kaosctl lint` refuses `walltime=`, `resumable=` and
 `checkpoint_every=` on a step ([L-E06](lint/L-E06.md)).
 

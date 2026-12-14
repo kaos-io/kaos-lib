@@ -40,6 +40,12 @@ Each run saves its own model. The model `model` has one version for each run, an
 slowest (`lr` 0.1 with `batch` 16, then 0.1 with 32, then 0.01 with 16, and so on). One run of the step is called an
 *item*, and its number is its `index`.
 
+## Before you fan out
+
+Run the training once as a single step, with no `matrix=`, and make it green from the first step to the last. Then add
+the fan-out. A mistake in the step (a missing package, a wrong name, a refused write) then shows once, not in every
+run of the sweep.
+
 ## Choose values on the run form
 
 The run form has two fields for a step with `matrix=`. The values in `pipeline.py` are only the default.

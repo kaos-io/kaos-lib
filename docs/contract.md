@@ -140,8 +140,9 @@ step again, and the step must give a correct result when it is run again. Two th
 
 What the platform does when a step is stopped: a step that saved progress through `kaos_lib.checkpoint` continues from it
 in a new run; a step that saved none is run again from the start when its machine was lost, at most twice, and ends
-when it only ran out of time. Nothing runs a step again when its own code fails: fix the step. You set no time limit
-and no checkpoint interval ([Long jobs](long-jobs.md#nothing-to-set)).
+when it only ran out of time. Nothing runs a step again when its own code fails: fix the step. The time limit of an HPC
+(Slurm) step is set on the run form, and no time limit or checkpoint interval is set in `pipeline.py`
+([Long jobs](long-jobs.md#nothing-to-set)).
 
 ## What the platform refuses
 

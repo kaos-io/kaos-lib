@@ -10,6 +10,7 @@ PRD novelcore/kaos#1911 F-02: one step contract. **Breaking: no app is moved; ev
 template.** Nothing in kaos-lib converts an old app.
 
 ### Added
+- Docs: the time limit of an HPC (Slurm) step is set on the run form (the pages said you set none); a page on lanes; a recipe that trains, evaluates and registers a model with MLflow; a note to run a training once as a single step before a sweep (PRD novelcore/kaos#2649 AC-82).
 - `kaosctl login` also asks for the role claims (`urn:zitadel:iam:org:projects:roles`) when it signs you in for the
   project's MLflow, so your token carries your groups; project MLflow refuses a token without an allowed group (PRD novelcore/kaos#2649 AC-42).
   Sign in again with `kaosctl login` after you update.
