@@ -57,10 +57,10 @@ into the folder, and a continued step resumes from it, with no code from you. A 
 (`resume=`, `ckpt_path=`, `resume_from_checkpoint=`) is left alone. [Reference](reference.md#run-tools) says how to turn
 the hooks off.
 
-## Nothing to set
+## Nothing to set in `pipeline.py` { #nothing-to-set }
 
-You set no time limit and no checkpoint interval, in `pipeline.py` or anywhere else. The platform chooses the time
-of a step, and finds out by itself whether the step saves progress: a step that does is continued after it was
+You set no time limit and no checkpoint interval in `pipeline.py`. The time limit of an HPC (Slurm) step is a field of
+the run form ([the time of a step](hpc.md#the-time-of-a-step)). The platform finds out by itself whether the step saves progress: a step that does is continued after it was
 cut, a step that does not is run again from the start. `kaosctl lint` refuses `walltime=`, `resumable=` and
 `checkpoint_every=` on a step ([L-E06](lint/L-E06.md)).
 
@@ -95,7 +95,7 @@ if checkpoint.stop_requested():
 | done | the step finished |
 | one job, no saved progress | "Ended: it ran <limit> on HPC (Slurm) without saving progress. A step that saves progress through the library is continued instead." |
 | a continuation saved nothing new | "Ended: the last job saved nothing new, so it did not get past <its checkpoint>." |
-| the cap reached | "Ended: it reached the platform's cap of 7 days." |
+| the cap reached | "Ended: it reached the platform's cap of <limit>." The limit is the one on the run form, else the project's longest time (7 days at most). |
 | the budget used up | "Ended: the project's HPC budget is used up." |
 
 The step's own error is shown as it is. A machine lost under a step is replaced and the step is run again from its

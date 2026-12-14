@@ -50,6 +50,69 @@ On the platform's own machines, always. The run form offers a `publish` step no 
 
 `step.input("model")` is the model `train` wrote. `step.result(delivered=name)` is the whole record of the delivery.
 
+## Recipe: train, evaluate, register a model with MLflow
+
+Three steps: `train` logs the model, `evaluate` scores it, and `register` (a `publish` step) registers it in the
+project's MLflow only when the score passed. kaos-lib has no register call of its own: use MLflow's, under a name that
+starts with your app's name. kaos-lib notes the registered version in the step's `writes` ([Models in MLflow](data-writes.md#models-in-mlflow)).
+
+```python title="pipeline.py"
+from kubecore.authoring import model, step  # provided by the platform
+
+train = step("train", kind="train", produces=[model("model")])
+evaluate = step("evaluate", kind="evaluate", needs=[train])
+register = step("register", kind="publish", needs=[train, evaluate], when="evaluate.passed == true")
+```
+
+```python title="steps/train/app/entry.py"
+import mlflow
+import mlflow.sklearn
+from kaos_lib import mlflow as tracking
+from kaos_lib import step
+from sklearn.linear_model import LogisticRegression
+
+ctx = step.start()
+tracking.mlflow()  # signs in and points `mlflow` at the project's server
+mlflow.set_experiment(ctx.app)  # the name starts with the app's name
+with mlflow.start_run(run_name=ctx.run):
+    model = LogisticRegression().fit(X, y)  # your training
+    info = mlflow.sklearn.log_model(model, name="model")  # logged, not registered yet
+mlflow.sklearn.save_model(model, str(step.output("model") / "sklearn"))  # the files of the model output of `train`
+step.result(model_uri=info.model_uri)
+```
+
+```python title="steps/evaluate/app/entry.py"
+import mlflow.sklearn
+from kaos_lib import mlflow as tracking
+from kaos_lib import step
+
+ctx = step.start()
+tracking.mlflow()
+model = mlflow.sklearn.load_model(step.upstream("train").values["model_uri"])
+score = float(model.score(X_test, y_test))  # your measuring
+step.result(score=score, passed=score >= 0.9)
+```
+
+```python title="steps/register/app/entry.py"
+import mlflow
+from kaos_lib import mlflow as tracking
+from kaos_lib import step
+
+ctx = step.start()
+tracking.mlflow()
+uri = step.upstream("train").values["model_uri"]
+version = mlflow.register_model(uri, f"{ctx.app}.classifier")
+step.result(registered=f"{ctx.app}.classifier", version=version.version)
+```
+
+To register straight from `train`, pass `registered_model_name=f"{ctx.app}.classifier"` to `mlflow.sklearn.log_model`
+and drop the `register` step. Use the call of your framework's flavor (`mlflow.pytorch.log_model`, and so on).
+
+The image of each step needs what its flavor needs: `mlflow.sklearn` needs `scikit-learn`, `pandas` and `skops` in that step's
+requirements ([Add packages](add-packages.md)). kaos-lib brings `mlflow-skinny`, which has none of them. A step that
+lacks one fails at the import or at `log_model`, so run each step once on your machine first
+([Try it locally](try-it-locally.md)).
+
 ## Common mistakes
 
 | the mistake | what you get |

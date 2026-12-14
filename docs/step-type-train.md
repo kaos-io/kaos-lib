@@ -23,7 +23,7 @@ machines: the run form offers it no HPC class.
 - Checks, when the pipeline is built, that `produces=` holds a model.
 - Keeps the model of each run in its own folder, `<name>/<experiment>/<run>/`, so a later run never overwrites it
   ([models and artifacts](data-writes.md#models-and-artifacts)).
-- Continues a step that saved progress ([Long jobs](long-jobs.md)) from its newest checkpoint when its machine is lost or its job ends. You set no time limit.
+- Continues a step that saved progress ([Long jobs](long-jobs.md)) from its newest checkpoint when its machine is lost or its job ends. The time limit of an HPC (Slurm) step is set on the run form, not in `pipeline.py`, and it caps the step's total time over all its jobs ([HPC (Slurm)](hpc.md#the-time-of-a-step)).
 - Ends a GPU step that shows no GPU use and no new log line for 20 minutes, as idle (`idle_timeout=` changes it).
 
 The type `train` adds the rule that the step produces a model.
