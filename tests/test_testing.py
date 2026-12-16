@@ -324,3 +324,13 @@ def test_used_in_place_the_folder_is_found_as_the_output_of_its_step_and_as_the_
     assert local.staged_dir("0" * 64, repo="dataset-clean") is None
     testing.stage_input(staged, "clean", target)                                # again: still one entry
     assert json.loads(local.staged_marker(target).read_text())["also_repos"] == ["dataset-clean"]
+
+
+def test_the_staged_root_given_as_the_source_is_refused_even_when_the_target_does_not_exist_yet(tmp_path):
+    from kaos_lib.errors import KaosLibError
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "other.txt").write_text("o")
+    with pytest.raises(KaosLibError, match="nested"):
+        testing.stage_input(staged, "clean", staged)
+    assert not (staged / "clean").exists() and (staged / "other.txt").is_file()

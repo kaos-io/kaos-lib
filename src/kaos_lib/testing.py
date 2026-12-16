@@ -89,13 +89,12 @@ def staged_in_place(target: pathlib.Path, folder) -> bool:
         raise KaosLibError(f"no such folder: {folder}. Give a folder that exists.")
     if target.exists() and _same(target, folder):
         return True
-    if target.exists():
-        given = {os.path.abspath(folder), os.path.realpath(folder)}
-        held = {os.path.abspath(target), os.path.realpath(target)}
-        if any(_below(g, target) for g in given) or any(_below(h, folder) for h in held):
-            raise KaosLibError(f"the input folder {folder} and the staged folder {target} are nested (one is inside "
-                               f"the other), so copying one over the other would delete the data. Give a folder "
-                               f"outside {target}.")
+    given = {os.path.abspath(folder), os.path.realpath(folder)}
+    held = {os.path.abspath(target), os.path.realpath(target)}
+    if any(_below(g, target) for g in given) or any(_below(h, folder) for h in held):
+        raise KaosLibError(f"the input folder {folder} and the staged folder {target} are nested (one is inside "
+                           f"the other), so copying one over the other would delete the data. Give a folder "
+                           f"outside {target}.")
     return False
 
 
