@@ -132,7 +132,7 @@ template.** Nothing in kaos-lib converts an old app.
   is created.
 
 ### Fixed
-- `kaosctl step run --input NAME=.kaos/local/staged/NAME` no longer deletes the folder and fails with `FileNotFoundError`: a folder that is already staged as that input is used where it is, and a folder inside it or holding it is refused before anything is deleted. `kaos_lib.testing` `inputs=` behaves the same.
+- `kaosctl step run --input NAME=.kaos/local/staged/NAME` no longer deletes the folder and fails with `FileNotFoundError`: a folder that is already staged as that input (found by what is on disk, so another letter case or a link counts) is used where it is; nothing is copied or deleted, only its record is updated, and the step that made it still finds it through `needs=`. A folder nested with it is refused before anything is deleted. A folder that does not exist is refused by name, and a failed `<dataset>@<version>` sample leaves the staged input as it was. `kaos_lib.testing` `inputs=` behaves the same.
 - The `data.yaml` written beside a staged or downloaded yolo dataset is put in place whole. Steps of several jobs on
   one machine share that folder, and a step could read the file while another was writing it and find it empty.
 - `step.input()` of a dataset with the yolo layout beside an HPC (Slurm) job: the folder held only `data.yaml`, so a path below it (`step.input("dataset") / "images"`) found nothing, while on a pod it holds the data. The folder now also links every other top-level name of the staged copy; the staged copy itself is not written to.

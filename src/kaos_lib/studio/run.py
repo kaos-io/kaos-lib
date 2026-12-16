@@ -116,9 +116,18 @@ def stage_inputs(step: steps.StepInfo, args, params: dict, staged: pathlib.Path)
             where = (f"the folder {value}, used where it is" if testing.staged_in_place(target, value)
                      else f"the folder {value}")
             reads.append(testing.stage_input(staged, name, value, repo, ref))
+        elif "@" not in value:
+            raise KaosLibError(f"--input {name}: no such folder: {value}; give a folder or <dataset>@<version>.")
         else:
+            fetched = staged / f".{name}.sampling"          # the old folder stays until the sample is whole
+            shutil.rmtree(fetched, ignore_errors=True)
+            try:
+                files, size = sample.pull_sample(value, fetched, args.sample_mb)
+            except BaseException:
+                shutil.rmtree(fetched, ignore_errors=True)
+                raise
             shutil.rmtree(target, ignore_errors=True)
-            files, size = sample.pull_sample(value, target, args.sample_mb)
+            fetched.rename(target)
             reads.append(testing.mark(target, sample.repository(value), value.partition("@")[2], sample.layout(value)))
             where = f"a sample of {value} ({files} file(s), {size // 1024} KiB)"
         print(f"  input {name}: {where}")

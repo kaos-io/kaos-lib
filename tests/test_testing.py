@@ -256,3 +256,71 @@ def test_another_folder_is_still_copied_and_a_stale_target_is_replaced(tmp_path)
     read = testing.stage_input(staged, "clean", other)
     assert sorted(p.name for p in (staged / "clean").iterdir()) == ["new.txt"]
     assert (other / "new.txt").is_file() and read["name"] == "clean"
+
+
+def case_insensitive(tmp_path):
+    probe = tmp_path / "CaseProbe"
+    probe.mkdir()
+    return (tmp_path / "caseprobe").exists()
+
+
+@pytest.mark.parametrize("given", ["staged/CLEAN", "STAGED/clean", "STAGED/CLEAN"])
+def test_another_letter_case_of_the_staged_folder_is_the_same_folder(tmp_path, monkeypatch, given):
+    if not case_insensitive(tmp_path):
+        pytest.skip("this filesystem tells letter cases apart")
+    staged = staged_with(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    testing.stage_input(staged, "clean", given)
+    assert sorted(p.name for p in (staged / "clean").iterdir()) == ["a.txt", "b.txt"]
+
+
+def test_another_letter_case_of_a_nested_folder_is_refused_and_nothing_is_deleted(tmp_path):
+    from kaos_lib.errors import KaosLibError
+    if not case_insensitive(tmp_path):
+        pytest.skip("this filesystem tells letter cases apart")
+    staged = staged_with(tmp_path)
+    (staged / "clean/sub").mkdir()
+    for given in (tmp_path / "STAGED/clean/sub", tmp_path / "STAGED"):
+        with pytest.raises(KaosLibError):
+            testing.stage_input(staged, "clean", given)
+    assert sorted(p.name for p in (staged / "clean").iterdir()) == ["a.txt", "b.txt", "sub"]
+
+
+def test_a_link_inside_the_staged_folder_that_points_outside_is_refused_and_nothing_is_deleted(tmp_path):
+    from kaos_lib.errors import KaosLibError
+    staged = staged_with(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "o.txt").write_text("o")
+    (staged / "clean/lnk").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(KaosLibError):
+        testing.stage_input(staged, "clean", staged / "clean/lnk")
+    assert (staged / "clean/a.txt").is_file() and (outside / "o.txt").is_file()
+
+
+def test_a_missing_source_is_refused_before_the_target_is_deleted(tmp_path):
+    from kaos_lib.errors import KaosLibError
+    staged = staged_with(tmp_path)
+    with pytest.raises(KaosLibError, match="no such folder"):
+        testing.stage_input(staged, "clean", tmp_path / "nope")
+    assert (staged / "clean/a.txt").is_file()
+
+
+def test_used_in_place_the_folder_is_found_as_the_output_of_its_step_and_as_the_input(tmp_path, monkeypatch):
+    import json
+    from kaos_lib.layouts import local
+    from kaos_lib.transfer import fingerprint
+    staged = staged_with(tmp_path)
+    target = staged / "clean"
+    commit = fingerprint(target)
+    local.staged_marker(target).write_text(json.dumps(
+        {"repo": "dataset-app-clean", "commit": commit, "full": True, "layout": "raw", **local.stamp(target)}))
+    monkeypatch.setenv(local.STAGED_ENV, str(staged))
+    read = testing.stage_input(staged, "clean", target)
+    assert read["commit"] == commit and read["repo"] == "dataset-clean"
+    assert local.staged_dir(commit, repo="dataset-app-clean") == target        # the needs= path
+    assert local.staged_dir(commit, repo="dataset-clean") == target            # the inputs= path
+    assert local.staged_dir(commit, repo="dataset-other") is None
+    assert local.staged_dir("0" * 64, repo="dataset-clean") is None
+    testing.stage_input(staged, "clean", target)                                # again: still one entry
+    assert json.loads(local.staged_marker(target).read_text())["also_repos"] == ["dataset-clean"]

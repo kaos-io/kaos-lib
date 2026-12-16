@@ -541,3 +541,25 @@ def test_a_folder_nested_with_the_staged_input_is_refused_by_step_run_and_keeps_
     (inside / "d.jpg").write_bytes(b"x")
     assert cli.main(["step", "run", "consume", str(repo), "--input", f"clean={inside}"]) != 0
     assert (inside / "d.jpg").is_file() and (staged / "clean/a.jpg").is_file()
+
+
+def test_a_mistyped_folder_is_refused_by_name_and_the_staged_input_stays(repo, images, capsys):
+    _consumer_repo(repo)
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    capsys.readouterr()
+    staged = repo / ".kaos/local/staged"
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}x"]) != 0
+    assert "no such folder" in capsys.readouterr().err
+    assert (staged / "dataset/a.jpg").is_file()
+
+
+def test_a_sample_that_fails_leaves_the_staged_input_as_it_was(repo, images, monkeypatch, capsys):
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    capsys.readouterr()
+    fake = FakeLakeFS()
+    fake.add_repo("dataset-empty", metadata={"kaos.kind": "dataset"}, files={})
+    fake.tag("dataset-empty", "v1")
+    monkeypatch.setattr(sample.LakeFS, "connect", classmethod(lambda cls, *a, **k: fake.client()))
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", "dataset=dataset-empty@v1"]) != 0
+    staged = repo / ".kaos/local/staged"
+    assert (staged / "dataset/a.jpg").is_file() and not (staged / ".dataset.sampling").exists()
