@@ -113,8 +113,9 @@ def stage_inputs(step: steps.StepInfo, args, params: dict, staged: pathlib.Path)
         target, value = staged / name, given[name]
         repo, ref = _dataset_of(params, name)
         if pathlib.Path(value).is_dir():
+            where = (f"the folder {value}, used where it is" if testing.staged_in_place(target, value)
+                     else f"the folder {value}")
             reads.append(testing.stage_input(staged, name, value, repo, ref))
-            where = f"the folder {value}"
         else:
             shutil.rmtree(target, ignore_errors=True)
             files, size = sample.pull_sample(value, target, args.sample_mb)

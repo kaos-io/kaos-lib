@@ -496,3 +496,48 @@ def test_a_matrix_step_that_ran_no_item_here_is_seen_as_not_run(matrix_repo, cap
     assert cli.main(["step", "run", "pick-best", str(matrix_repo)]) == 0
     out = capsys.readouterr().out
     assert "no item ran here successfully" in out and "kaosctl step run train --matrix-index N" in out and "absent None" in out
+
+
+# ------------------------------------------------------------------------ an --input that is already staged
+def _consumer_repo(repo):
+    (repo / "pipeline.py").write_text(
+        "from kubecore.authoring import dataset, model, pipeline, step\n\n"
+        "with pipeline('p') as p:\n"
+        "    load = step('dataset-loading', kind='transform', inputs=['dataset'], produces=[dataset('clean')])\n"
+        "    step('consume', kind='train', inputs=['clean'], produces=[model('m')])\n")
+    folder = repo / "steps/consume"
+    (folder / "app").mkdir(parents=True, exist_ok=True)
+    (folder / "app/__init__.py").write_text("")
+    (folder / "Dockerfile").write_text("FROM python:3.12\n")
+    (folder / "app/entry.py").write_text(
+        "from kaos_lib import step\n\nstep.start()\n"
+        "names = sorted(p.name for p in step.input('clean').iterdir())\n"
+        "print('CONSUME READS', ','.join(names))\n"
+        "(step.output('m') / 'w.txt').write_text('w')\nstep.result()\n")
+    fake_venv(folder)
+    return repo
+
+
+def test_a_folder_that_is_already_staged_is_used_where_it_is_by_the_next_step(repo, images, capsys, monkeypatch):
+    _consumer_repo(repo)
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    capsys.readouterr()
+    staged = repo / ".kaos/local/staged"
+    monkeypatch.chdir(repo)
+    assert cli.main(["step", "run", "consume", str(repo), "--input", "clean=.kaos/local/staged/clean"]) == 0
+    out = capsys.readouterr().out
+    assert "input clean: the folder .kaos/local/staged/clean, used where it is" in out
+    assert "CONSUME READS a.jpg,b.jpg,c.jpg" in out
+    assert sorted(p.name for p in (staged / "clean").iterdir()) == ["a.jpg", "b.jpg", "c.jpg"]
+
+
+def test_a_folder_nested_with_the_staged_input_is_refused_by_step_run_and_keeps_the_data(repo, images, capsys):
+    _consumer_repo(repo)
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    capsys.readouterr()
+    staged = repo / ".kaos/local/staged"
+    inside = staged / "clean/sub"
+    inside.mkdir()
+    (inside / "d.jpg").write_bytes(b"x")
+    assert cli.main(["step", "run", "consume", str(repo), "--input", f"clean={inside}"]) != 0
+    assert (inside / "d.jpg").is_file() and (staged / "clean/a.jpg").is_file()

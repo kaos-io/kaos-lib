@@ -209,3 +209,50 @@ def test_a_step_that_skips_itself_leaves_a_skipped_result_and_a_needed_skipped_s
             entry()
     assert stop.value.code == 0
     assert run.result == {"version": 1, "status": "skipped", "reason": "evaluate was skipped: score too low"}
+
+
+# ------------------------------------------------------------------ stage_input: a folder that is already staged
+def staged_with(tmp_path, names=("a.txt", "b.txt")):
+    staged = tmp_path / "staged"
+    (staged / "clean").mkdir(parents=True)
+    for name in names:
+        (staged / "clean" / name).write_text(name)
+    return staged
+
+
+@pytest.mark.parametrize("how", ["absolute", "relative", "symlink", "dotted"])
+def test_the_staged_folder_itself_is_used_where_it_is(tmp_path, monkeypatch, how):
+    staged = staged_with(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    given = {"absolute": staged / "clean", "relative": "staged/clean", "dotted": "staged/../staged/./clean"}.get(how)
+    if how == "symlink":
+        given = tmp_path / "link"
+        given.symlink_to(staged / "clean", target_is_directory=True)
+    read = testing.stage_input(staged, "clean", given)
+    assert sorted(p.name for p in (staged / "clean").iterdir()) == ["a.txt", "b.txt"]
+    assert (staged / "clean/a.txt").read_text() == "a.txt"
+    assert read["name"] == "clean" and read["commit"] and read["ref"] == "local"
+    assert (staged / "clean.kaos-ready").is_file()
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_a_folder_nested_with_the_staged_one_is_refused_and_nothing_is_deleted(tmp_path, inside):
+    from kaos_lib.errors import KaosLibError
+    staged = staged_with(tmp_path)
+    (staged / "clean/sub").mkdir()
+    (staged / "clean/sub/c.txt").write_text("c")
+    given = staged / "clean/sub" if inside else staged        # inside staged/clean, or staged/clean inside it
+    with pytest.raises(KaosLibError) as caught:
+        testing.stage_input(staged, "clean", given)
+    assert str(staged / "clean") in str(caught.value) and str(given) in str(caught.value)
+    assert "outside" in str(caught.value)
+    assert sorted(p.name for p in (staged / "clean").iterdir()) == ["a.txt", "b.txt", "sub"]
+    assert (staged / "clean/sub/c.txt").read_text() == "c"
+
+
+def test_another_folder_is_still_copied_and_a_stale_target_is_replaced(tmp_path):
+    staged = staged_with(tmp_path, names=("stale.txt",))
+    other = folder(tmp_path, ["new.txt"])
+    read = testing.stage_input(staged, "clean", other)
+    assert sorted(p.name for p in (staged / "clean").iterdir()) == ["new.txt"]
+    assert (other / "new.txt").is_file() and read["name"] == "clean"

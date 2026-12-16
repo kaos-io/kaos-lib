@@ -27,6 +27,7 @@ import shutil
 from typing import Optional
 
 from . import datasets, lock, step
+from .errors import KaosLibError
 from .layouts import local
 from .transfer import fingerprint
 
@@ -67,9 +68,27 @@ def mark(folder: pathlib.Path, repo: str, ref: str = "local", layout: str = "raw
     return {"name": folder.name, "repo": repo, "owner": None, "ref": ref, "commit": commit}
 
 
+def staged_in_place(target: pathlib.Path, folder) -> bool:
+    """True when ``folder`` is the folder ``target`` itself. Raises ``KaosLibError`` when one is inside the other."""
+    real_target, real_folder = target.resolve(), pathlib.Path(folder).resolve()
+    if real_target == real_folder:
+        return True
+    if real_target in real_folder.parents or real_folder in real_target.parents:
+        raise KaosLibError(f"the input folder {folder} and the staged folder {target} hold one another "
+                           f"({real_folder} and {real_target}), so copying one over the other would delete the data. "
+                           f"Give a folder outside {target}.")
+    return False
+
+
 def stage_input(staged: pathlib.Path, name: str, folder, repo: Optional[str] = None, ref: str = "local") -> dict:
-    """Copy ``folder`` to ``staged/<name>`` as the input ``name`` and return its ledger read."""
+    """Copy ``folder`` to ``staged/<name>`` as the input ``name`` and return its ledger read.
+
+    A ``folder`` that is ``staged/<name>`` itself (the same path once resolved, so a relative path or a link counts) is
+    used where it is: nothing is deleted or copied. A folder inside it, or one it is inside, is refused before
+    anything is deleted."""
     target = staged / name
+    if staged_in_place(target, folder):
+        return mark(target, repo or datasets.dataset_repo(name), ref)
     shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(folder, target)
     return mark(target, repo or datasets.dataset_repo(name), ref)
