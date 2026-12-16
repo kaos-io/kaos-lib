@@ -131,7 +131,9 @@ def staged_dir(commit: str, required: Optional[str] = None, *, repo: str,
         info = staged_info(staged)
         if "inode" in info and not _stamped(info, staged):      # written by kaos-lib (a local run); the platform's has none
             continue
-        if (info.get("repo"), info.get("commit"), info.get("owner") or None) != (repo, commit, owner or None):
+        if (info.get("commit"), info.get("owner") or None) != (commit, owner or None):
+            continue
+        if repo != info.get("repo") and repo not in (info.get("also_repos") or []):   # also_repos: kaos-lib's local record only
             continue
         if info.get("full") is True and (not required or (staged / required).is_file()):
             return staged

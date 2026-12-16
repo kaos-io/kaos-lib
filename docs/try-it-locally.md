@@ -69,7 +69,10 @@ Result of hello-world (kept in .kaos/local/results/hello-world.json):
 Done: hello-world exited 0. Next: kaosctl step run <the step that needs hello-world>, or kaosctl build hello-world
 ```
 
-A step that needs an earlier step finds that step's last local result, so run them in order. Nothing is uploaded: outputs
+A step that needs an earlier step finds that step's last local result, so run them in order. A step that reads the output of a step in `needs=` needs no `--input` for it, as long as that name is not in the step's own `inputs=`.
+To feed a folder that is already in `.kaos/local/staged/<name>` (for example an earlier step's output) to `--input <name>`, give it as it is: it is used where it is. Nothing is copied or deleted; only its record is updated.
+kaos-lib 0.5.0rc28 and earlier delete that folder: copy it outside `.kaos/local/staged/` first and pass the copy.
+Nothing is uploaded: outputs
 stay in `.kaos/local/staged/<name>/`. Every flag, and what `--params-file` and `--python` do, is in the
 [Reference](reference.md#kaosctl-step-run).
 

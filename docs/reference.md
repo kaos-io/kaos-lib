@@ -119,11 +119,15 @@ Exit codes and error messages: [When something goes wrong](when-something-goes-w
 |---|---|
 | `--params-file FILE` | the settings the step reads: a section for each config file, with the values you want |
 | `--context FILE` | a context file of your project that the platform keeps; you do not make it yourself. Without `--params-file` the settings need it |
-| `--input NAME=FOLDER` | gives an input a folder as it is. Folders alone work offline |
+| `--input NAME=FOLDER` | gives an input a folder as it is. Folders alone work offline. A folder already in `.kaos/local/staged/NAME` (for example an earlier step's output) is used where it is: nothing is copied or deleted, only its record is updated |
 | `--input NAME=dataset-x@v1` | downloads a small sample of that version with your own sign-in; `--sample-mb` sets the most |
 | `--python INTERPRETER` | runs the step with a Python you already have, for a step with heavy dependencies; a relative path is taken from the folder you run the command in |
 
-A step that needs an earlier step finds that step's last local result. Nothing is uploaded: outputs stay in
+A step that needs an earlier step finds that step's last local result. A step that reads the output of a step in `needs=` needs no `--input` for it, as long as that name is not in the step's own `inputs=`.
+You may give a folder that is already in `.kaos/local/staged/<name>` to `--input <name>`: it is used where it is. Nothing is copied or deleted; only its record is updated.
+A folder inside `.kaos/local/staged/<name>`, or one that holds it, is refused: give a folder outside it.
+kaos-lib 0.5.0rc28 and earlier delete that folder: copy it outside `.kaos/local/staged/` first and pass the copy.
+Nothing is uploaded: outputs stay in
 `.kaos/local/staged/<name>/` and results in `.kaos/local/results/`, and the version shown for them is a fingerprint of the
 content: the same files give the same one. The step runs with a short list of your environment variables, and the
 addresses and tokens the platform gives a running step are not passed, even if your shell has them.

@@ -27,6 +27,7 @@ import shutil
 from typing import Optional
 
 from . import datasets, lock, step
+from .errors import KaosLibError
 from .layouts import local
 from .transfer import fingerprint
 
@@ -67,12 +68,63 @@ def mark(folder: pathlib.Path, repo: str, ref: str = "local", layout: str = "raw
     return {"name": folder.name, "repo": repo, "owner": None, "ref": ref, "commit": commit}
 
 
+def _same(a, b) -> bool:
+    """True when ``a`` and ``b`` are one folder on disk (the filesystem says so, whatever the letter case or links)."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _below(path, folder) -> bool:
+    """True when ``folder`` is one of the parents of ``path``, as the filesystem sees it."""
+    return any(_same(parent, folder) for parent in pathlib.Path(path).parents)
+
+
+def staged_in_place(target: pathlib.Path, folder) -> bool:
+    """True when ``folder`` is the folder ``target`` itself (same folder on disk: a relative path, a link or another
+    letter case counts). Raises ``KaosLibError`` when the folder is missing or one is inside the other, so the caller
+    never deletes the data it is about to copy."""
+    if not os.path.isdir(folder):
+        raise KaosLibError(f"no such folder: {folder}. Give a folder that exists.")
+    if target.exists() and _same(target, folder):
+        return True
+    given = {os.path.abspath(folder), os.path.realpath(folder)}
+    held = {os.path.abspath(target), os.path.realpath(target)}
+    if any(_below(g, target) for g in given) or any(_below(h, folder) for h in held):
+        raise KaosLibError(f"the input folder {folder} and the staged folder {target} are nested (one is inside "
+                           f"the other), so copying one over the other would delete the data. Give a folder "
+                           f"outside {target}.")
+    return False
+
+
+def _mark_in_place(target: pathlib.Path, repo: str, ref: str) -> dict:
+    """The ledger read of a staged folder that is used where it is. A record of this kaos-lib that is still valid
+    stays as it is (repository, commit); the repository the input is read as is added to ``also_repos``, so the
+    folder is found both as an output of its step and as this input."""
+    marker = local.staged_marker(target)
+    info = local.staged_info(target)
+    if "inode" in info and local._stamped(info, target) and info.get("full") is True \
+            and fingerprint(target) == info.get("commit"):
+        if repo != info.get("repo") and repo not in info.get("also_repos", []):
+            info["also_repos"] = [*info.get("also_repos", []), repo]
+            marker.write_text(json.dumps(info), encoding="utf-8")
+        return {"name": target.name, "repo": repo, "owner": None, "ref": ref, "commit": info["commit"]}
+    return mark(target, repo, ref)
+
+
 def stage_input(staged: pathlib.Path, name: str, folder, repo: Optional[str] = None, ref: str = "local") -> dict:
-    """Copy ``folder`` to ``staged/<name>`` as the input ``name`` and return its ledger read."""
+    """Copy ``folder`` to ``staged/<name>`` as the input ``name`` and return its ledger read.
+
+    A ``folder`` that is ``staged/<name>`` itself is used where it is: nothing is copied or deleted, only its record
+    is updated. A folder that is missing, or nested with ``staged/<name>``, is refused before anything is deleted."""
     target = staged / name
+    repo = repo or datasets.dataset_repo(name)
+    if staged_in_place(target, folder):
+        return _mark_in_place(target, repo, ref)
     shutil.rmtree(target, ignore_errors=True)
     shutil.copytree(folder, target)
-    return mark(target, repo or datasets.dataset_repo(name), ref)
+    return mark(target, repo, ref)
 
 
 def local_context(*, run: str, app: str, step_name: str, kind: str, experiment: str, params: dict, reads: list,
