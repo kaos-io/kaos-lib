@@ -817,6 +817,21 @@ def test_a_fresh_cache_gives_the_notice_with_no_read(repo, monkeypatch, capsys):
     assert "kaosctl upgrade" in capsys.readouterr().err
 
 
+def test_a_cache_stamp_in_the_future_reads_again(repo, monkeypatch, capsys):
+    import datetime as dt
+    from kaos_lib import addresses
+    base = "https://p.example.test"
+    (repo / ".kubecore").mkdir(exist_ok=True)
+    (repo / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    t0 = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(hours=1))
+    addresses.save_platform(base, {"version": "0.5.0", "supported": ">=0.3"})
+    monkeypatch.setattr(addresses, "now", lambda: t0)
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert len(reads) == 1 and "kaosctl upgrade" in capsys.readouterr().err
+
+
 def test_a_stale_cache_reads_again_and_keeps_the_new_fields(repo, monkeypatch, capsys):
     import datetime as dt
     from kaos_lib import addresses

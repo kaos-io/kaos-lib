@@ -158,7 +158,7 @@ def _platform_pin(root: pathlib.Path, offline: bool = False,
     kept = _kept(base)
     if kept:
         when = _seen_at(kept[1])
-        if offline or (when and addresses.now() - when < FRESH):
+        if offline or (when and dt.timedelta(0) <= addresses.now() - when < FRESH):
             if offline:
                 print(f"NOTE: --offline; using the engine {kept[0].get('version') or '?'} the platform at "
                       f"{_host(base)} published, kept {kept[1]}", file=sys.stderr)

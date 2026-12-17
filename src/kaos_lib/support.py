@@ -168,24 +168,31 @@ PlatformRead = namedtuple("PlatformRead", "state base engine addresses value")
 def platform_engine_read(root: pathlib.Path, timeout: float = 3.0) -> PlatformRead:
     """One read of the platform the app at ``root`` belongs to (``/kaos/v1/ui``), telling three answers apart:
     ``unreachable`` (no endpoint, a network error or timeout, a non-200 answer, a body that is not JSON),
-    ``no-engine`` (it answered and names no pipeline engine) and ``engine``. ``value`` is the whole
-    ``kaos_lib_support`` object (or None), for the version notice: one read per command."""
+    ``no-engine`` (it answered with a JSON object and names no pipeline engine) and ``engine``. ``value`` is the
+    whole ``kaos_lib_support`` object (or None), for the version notice: one read per command.
+
+    The endpoint needs no sign-in, so this is ONE plain GET (no credential, no retries) bounded by ``timeout``: an
+    environment credential is never sent to the address a cloned repository names, and an unreachable platform
+    costs at most ``timeout`` seconds."""
     import requests
 
+    from .config import resolve_endpoint
     from .errors import KaosLibError
     try:
-        client = _client(None, str(root))
+        base = resolve_endpoint(None, str(root))
     except KaosLibError:
         return PlatformRead(UNREACHABLE, None, None, None, None)
-    base = client.base_url
     try:
-        resp = client.session.get(base + UI_PATH, timeout=timeout, allow_redirects=False)
-        if resp.status_code != 200:
-            return PlatformRead(UNREACHABLE, base, None, None, None)
-        body = resp.json()
+        with requests.Session() as session:
+            resp = session.get(base + UI_PATH, timeout=timeout, allow_redirects=False)
+            if resp.status_code != 200:
+                return PlatformRead(UNREACHABLE, base, None, None, None)
+            body = resp.json()
     except (requests.RequestException, ValueError):
         return PlatformRead(UNREACHABLE, base, None, None, None)
-    value = body.get(UI_KEY) if isinstance(body, dict) else None
+    if not isinstance(body, dict):   # a captive portal or proxy, not the platform: it must never clear a kept engine
+        return PlatformRead(UNREACHABLE, base, None, None, None)
+    value = body.get(UI_KEY)
     if isinstance(value, str):
         try:
             value = json.loads(value)

@@ -234,6 +234,18 @@ def test_fresh_cache_skips_read(platform_app):
     assert calls == [platform_app]
 
 
+def test_a_cache_stamp_in_the_future_is_not_fresh(platform_app):
+    """A clock that was wrong once must not make a kept engine fresh for as long as the stamp lies ahead."""
+    sign_in()
+    CLOCK["now"] = T0 + dt.timedelta(hours=1)
+    pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))     # kept with a stamp 1 h ahead
+    CLOCK["now"] = T0
+    calls = []
+    pe.resolve_pin(None, None, {}, root=platform_app,
+                   reader=lambda root: calls.append(root) or reading("engine")(root))
+    assert calls == [platform_app], "a future stamp is read again"
+
+
 def test_offline_flag_uses_cache_only(platform_app, capsys):
     with pytest.raises(KaosLibError, match="no pipeline engine"):
         pe.resolve_pin(None, None, {}, root=platform_app, offline=True, reader=never)

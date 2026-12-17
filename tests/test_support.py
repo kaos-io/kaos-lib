@@ -473,6 +473,78 @@ def test_platform_engine_read_tells_the_three_states_apart(tmp_path, ui):
     assert support.platform_engine_read(tmp_path / "nowhere").state == "unreachable"
 
 
+def test_platform_engine_read_sends_no_credential_and_does_not_retry(tmp_path, monkeypatch):
+    """/kaos/v1/ui needs no sign-in: the read never uses the signed-in lakeFS session (its credential, its retries)."""
+    import requests
+
+    from kaos_lib.lakefs import LakeFS
+    root = app_root(tmp_path)
+    monkeypatch.setenv("LAKEFS_BEARER_TOKEN", "secret-token")
+    monkeypatch.setenv("LAKEFS_ACCESS_KEY", "AKIA")
+    monkeypatch.setenv("LAKEFS_SECRET_KEY", "shh")
+
+    def no_connect(*args, **kwargs):
+        raise AssertionError("platform_engine_read must not open the signed-in lakeFS session")
+    monkeypatch.setattr(LakeFS, "connect", classmethod(no_connect))
+    seen = []
+
+    def get(self, url, **kwargs):
+        seen.append((self, url, kwargs))
+        return _Resp(200, {support.UI_KEY: dict(POLICY, engine=ENGINE_BLOCK)})
+    monkeypatch.setattr(requests.Session, "get", get)
+    read = support.platform_engine_read(root)
+    assert read.state == "engine" and len(seen) == 1
+    session, url, kwargs = seen[0]
+    assert url == "https://lakefs.app.example.test/kaos/v1/ui" and kwargs["timeout"] == 3.0
+    assert "Authorization" not in session.headers and "Authorization" not in (kwargs.get("headers") or {})
+    assert session.auth is None and kwargs.get("auth") is None
+    assert all(adapter.max_retries.total == 0 for adapter in session.adapters.values()), "one GET, no retries"
+
+
+def test_an_unreachable_platform_is_one_try_of_at_most_3_seconds(tmp_path, monkeypatch):
+    """Signed in and offline: one connection attempt with the 3 s timeout and no Authorization on the wire (the
+    signed-in session retried five times with backoff: 15 s or more). Faked below urllib3's retry loop; no socket."""
+    import time
+
+    import requests
+    from urllib3.connectionpool import HTTPConnectionPool
+    from urllib3.exceptions import NewConnectionError
+    from urllib3.util import retry as urllib3_retry
+    root = app_root(tmp_path)
+    monkeypatch.setenv("LAKEFS_BEARER_TOKEN", "secret-token")
+    tries, sleeps = [], []
+
+    def refused(pool, conn, method, url, **kwargs):
+        tries.append((url, dict(kwargs.get("headers") or {}), kwargs.get("timeout")))
+        raise NewConnectionError(conn, "connection refused")
+    monkeypatch.setattr(HTTPConnectionPool, "_make_request", refused)
+    monkeypatch.setattr(urllib3_retry.time, "sleep", sleeps.append)
+    started = time.monotonic()
+    read = support.platform_engine_read(root)
+    assert read.state == "unreachable" and time.monotonic() - started < 3.0
+    assert len(tries) == 1 and sleeps == [], f"one GET, no retries: {len(tries)} tries, sleeps {sleeps}"
+    assert "Authorization" not in tries[0][1]
+    for failure in (requests.ConnectTimeout("slow"), requests.ReadTimeout("slow"), requests.ConnectionError("down")):
+        calls = []
+
+        def get(self, url, _failure=failure, **kwargs):
+            calls.append(kwargs["timeout"])
+            raise _failure
+        monkeypatch.setattr(requests.Session, "get", get)
+        assert support.platform_engine_read(root).state == "unreachable" and calls == [3.0]
+
+
+def test_a_200_answer_that_is_not_a_json_object_is_unreachable(tmp_path, ui):
+    """A captive portal or a proxy answering JSON is not the platform: it must never clear a kept engine."""
+    root = app_root(tmp_path)
+    for body in ([], "portal", 1, None):
+        ui.answer = _Resp(200, body)
+        read = support.platform_engine_read(root)
+        assert (read.state, read.engine, read.value) == ("unreachable", None, None), body
+    ui.answer = _Resp(200, {"other": 1})
+    assert support.platform_engine_read(root).state == "no-engine", "an object without the key is the platform"
+
+
 def test_support_import_stays_light():
     import subprocess
     out = subprocess.run([sys.executable, "-I", "-c", "import kaos_lib, sys; print('requests' in sys.modules)"],

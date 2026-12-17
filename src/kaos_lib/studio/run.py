@@ -356,7 +356,7 @@ def version_notice(root: pathlib.Path, args) -> None:
         live = None
         if kept:
             when = pipeline_engine._seen_at(kept[1])
-            if offline or (when and addresses.now() - when < pipeline_engine.FRESH):
+            if offline or (when and datetime.timedelta(0) <= addresses.now() - when < pipeline_engine.FRESH):
                 live = kept[0]
         if live is None and not offline:
             read = support.platform_engine_read_once(root)
