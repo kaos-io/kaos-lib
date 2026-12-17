@@ -642,3 +642,62 @@ def test_host_line_names_engine_version_and_source(repo, monkeypatch, capsys):
     monkeypatch.setattr(pipeline_engine, "resolve_pin", lambda *a, **k: pin)
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
     assert "settings composed from config/ with engine 1.2 (the platform at https://h)\n" in capsys.readouterr().err
+
+
+def _compose_returns(monkeypatch, text, seen=None):
+    def fake(root, args, local, **kw):
+        if seen is not None:
+            seen.update(kw)
+        return text
+    monkeypatch.setattr(run, "compose_params", fake)
+
+
+def test_params_writes_file(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "train:\n  epochs: 3\n")
+    assert cli.main(["params", str(repo)]) == 0
+    assert (repo / "params.yaml").read_text() == "train:\n  epochs: 3\n"
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "wrote params.yaml (1 sections)"
+    assert out[1] == "use it with: kaosctl step run <step> --params-file params.yaml"
+
+
+def test_params_suppresses_existing_file_note(repo, monkeypatch):
+    seen = {}
+    _compose_returns(monkeypatch, "a:\n  b: 1\n", seen)
+    assert cli.main(["params", str(repo), "--output", "o.yaml"]) == 0
+    assert seen == {"note_existing": False} and (repo / "o.yaml").is_file()
+
+
+def test_params_notes_missing_values_and_still_writes(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "data:\n  seed: ???\nplatform:\n  x: ???\n")
+    assert cli.main(["params", str(repo)]) == 0
+    captured = capsys.readouterr()
+    assert "NOTE" in captured.err and "data.seed" in captured.err and "platform.x" not in captured.err
+    assert (repo / "params.yaml").is_file()
+
+
+def test_params_refuses_overwrite(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "new: 1\n")
+    (repo / "params.yaml").write_text("old: 1\n")
+    assert cli.main(["params", str(repo)]) == 1
+    assert "--force" in capsys.readouterr().err
+    assert (repo / "params.yaml").read_text() == "old: 1\n"
+
+
+def test_params_force_overwrites(repo, monkeypatch):
+    _compose_returns(monkeypatch, "new: 1\n")
+    (repo / "params.yaml").write_text("old: 1\n")
+    assert cli.main(["params", str(repo), "--force"]) == 0
+    assert (repo / "params.yaml").read_text() == "new: 1\n"
+
+
+def test_params_absolute_output(repo, monkeypatch, tmp_path):
+    _compose_returns(monkeypatch, "new: 1\n")
+    target = tmp_path / "elsewhere.yaml"
+    assert cli.main(["params", str(repo), "--output", str(target)]) == 0
+    assert target.read_text() == "new: 1\n"
+
+
+def test_params_parser_has_set_and_output():
+    args = cli.build_parser().parse_args(["params", "--set", "a=1", "--output", "x.yaml"])
+    assert args.override == ["a=1"] and args.output == "x.yaml" and args.params_file is None

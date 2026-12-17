@@ -65,7 +65,7 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
     return py
 
 
-def compose_params(root: pathlib.Path, args, local: pathlib.Path) -> str:
+def compose_params(root: pathlib.Path, args, local: pathlib.Path, note_existing: bool = True) -> str:
     """The composed params.yaml text: `--params-file`, else the platform's pipeline engine (fetched, checked and run
     as `kaosctl render` does)."""
     if args.params_file:
@@ -83,10 +83,41 @@ def compose_params(root: pathlib.Path, args, local: pathlib.Path) -> str:
     text = pipeline_engine.compose(root, py, profile, list(args.override), local / "params.yaml")
     print(f"settings composed from config/ with engine {getattr(pin, 'version', '') or '?'} "
           f"({getattr(pin, 'source', '')})", file=sys.stderr)
-    if (root / "params.yaml").is_file():
+    if note_existing and (root / "params.yaml").is_file():
         print("NOTE: params.yaml in the app folder is not used: the settings are composed from config/. To run with "
               "that file instead, pass --params-file params.yaml.", file=sys.stderr)
     return text
+
+
+def write_params(args) -> int:
+    """The `kaosctl params` command: write the composed settings to a file you can read and edit. `???` values do
+    not stop it (they are listed in a NOTE); the existing-params.yaml NOTE is left out, as the file is the output."""
+    root = steps.repo_root(args.path)
+    target = pathlib.Path(args.output)
+    if not target.is_absolute():
+        target = root / target
+    if target.exists() and not args.force:
+        raise KaosLibError(f"{args.output} already exists: pass --force to overwrite it, or --output to write elsewhere.")
+    text = compose_params(root, args, local_dir(root), note_existing=False)
+    try:
+        params = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise KaosLibError(f"the composed parameters are not YAML ({exc}).") from None
+    if not isinstance(params, dict):
+        raise KaosLibError("the composed parameters are not a mapping.")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        raise KaosLibError(f"cannot write {args.output}: {exc.strerror or exc}") from None
+    gaps = missing_values(params, [s for s in params if s not in PLATFORM_SECTIONS])
+    shown = args.output
+    print(f"wrote {shown} ({len(params)} sections)")
+    print(f"use it with: kaosctl step run <step> --params-file {shown}")
+    if gaps:
+        print(f"NOTE: {', '.join(gaps)} have no default in config/: fill them in the file or give --set <key>=<value>.",
+              file=sys.stderr)
+    return 0
 
 
 def missing_values(params: dict, sections: Iterable[str]) -> list:
