@@ -30,7 +30,7 @@ def test_current_at_or_above_the_newest_release(installed):
 def test_behind_when_older_but_supported():
     got = verdict("0.3.2")
     assert got["verdict"] == "behind" and "0.4.0 is available" in got["message"]
-    assert "pip install --upgrade 'kaos-lib>=0.4.0'" in got["fix"] and "https://example.test/migrate" in got["fix"]
+    assert got["fix"] == "run `kaosctl upgrade` (migration: https://example.test/migrate)"
 
 
 def test_prerelease_counts_as_its_version():
@@ -83,7 +83,7 @@ def test_unsupported_outside_supported_and_any_deprecated_range():
 
 def test_no_migration_link_keeps_the_fix_short():
     got = verdict("0.3.0", dict(POLICY, migration=""))
-    assert got["fix"] == "pip install --upgrade 'kaos-lib>=0.4.0'"
+    assert got["fix"] == "run `kaosctl upgrade`"
 
 
 def test_json_string_input_is_parsed():
@@ -283,7 +283,7 @@ def test_cli_read_warns_when_unsupported(capsys, cli_on_fake):
     cli_on_fake.kaos[support.UI_PATH] = (200, {"kaos_lib_support": UNSUPPORTED_FOR_020})
     code, out, err = run(capsys, "dataset", "list")
     assert code == 0 and "dataset-default" in out
-    assert "WARNING: kaos-lib 0.2.0 is unsupported" in err and "Fix: pip install --upgrade" in err
+    assert "WARNING: kaos-lib 0.2.0 is unsupported" in err and "Fix: run `kaosctl upgrade`" in err
 
 
 @pytest.mark.parametrize("argv", [
@@ -482,3 +482,20 @@ def test_support_import_stays_light():
 
 def test_platform_support_moved_with_an_alias():
     assert cli._platform_support is support.platform_support
+
+
+@pytest.mark.parametrize("installed", ["0.3.2", "0.2.5", "0.1.0"])
+def test_fix_says_kaosctl_upgrade(installed):
+    for meta in (POLICY, {k: v for k, v in POLICY.items() if k != "migration"}):
+        got = verdict(installed, meta)
+        assert got["verdict"] in ("behind", "deprecated", "unsupported")
+        assert "kaosctl upgrade" in got["fix"] and "pip install" not in got["fix"]
+
+
+def test_no_pip_install_hint_in_source():
+    import pathlib
+    root = pathlib.Path(kaos_lib.__file__).resolve().parents[2]
+    found = [str(p) for folder in ("src", "docs") for p in (root / folder).rglob("*")
+             if p.is_file() and p.suffix in (".py", ".md", ".yaml", ".txt", ".json")
+             and p != pathlib.Path(__file__).resolve() and "pip install --upgrade 'kaos-lib" in p.read_text(errors="ignore")]
+    assert found == []

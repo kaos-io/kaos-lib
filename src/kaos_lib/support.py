@@ -106,7 +106,7 @@ def check(installed: str, support_json: Union[str, dict, None], today: Optional[
         return _result(UNKNOWN, f"cannot tell whether kaos-lib {installed} is supported: "
                                 f"malformed support metadata ({exc.__class__.__name__}: {exc})")
     migration = str(support_json.get("migration") or "")
-    upgrade = f"pip install --upgrade 'kaos-lib>={newest}'" + (f" (migration: {migration})" if migration else "")
+    upgrade = "run `kaosctl upgrade`" + (f" (migration: {migration})" if migration else "")
     if supported.contains(mine, prereleases=True):
         if mine >= newest:
             return _result(CURRENT, f"kaos-lib {mine} is current")
@@ -198,6 +198,18 @@ def platform_engine_read(root: pathlib.Path, timeout: float = 3.0) -> PlatformRe
     if isinstance(engine, dict) and engine.get("wheel"):
         return PlatformRead(ENGINE, base, engine, found, value)
     return PlatformRead(NO_ENGINE, base, None, found, value)
+
+
+_READS: dict = {}
+
+
+def platform_engine_read_once(root: pathlib.Path, timeout: float = 3.0) -> PlatformRead:
+    """``platform_engine_read``, once per process and per app folder: the version notice and the engine choice of one
+    command share one read."""
+    key = str(pathlib.Path(root).resolve())
+    if key not in _READS:
+        _READS[key] = platform_engine_read(root, timeout)
+    return _READS[key]
 
 
 def _tag_mlflow(verdict: str) -> None:

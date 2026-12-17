@@ -151,7 +151,7 @@ def _engine_pin(base: str, engine: dict) -> EnginePin:
 
 
 def _platform_pin(root: pathlib.Path, offline: bool = False,
-                  reader: Callable = support.platform_engine_read) -> Optional[EnginePin]:
+                  reader: Callable = support.platform_engine_read_once) -> Optional[EnginePin]:
     """The engine the app's platform publishes (see the module text), None when there is none to use, or
     KaosLibError when the platform answers in a way that must stop the run."""
     base = _base_of(root)
@@ -209,7 +209,7 @@ def resolve_pin(flag: Optional[str] = None, context: Optional[str] = None, envir
     if found:
         return found
     if root is not None:
-        found = _platform_pin(pathlib.Path(root), offline, reader or support.platform_engine_read)
+        found = _platform_pin(pathlib.Path(root), offline, reader or support.platform_engine_read_once)
         if found:
             return found
     named = _release_pin()

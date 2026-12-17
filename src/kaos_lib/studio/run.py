@@ -343,6 +343,23 @@ def print_result(step: steps.StepInfo, work: pathlib.Path, results: pathlib.Path
         print(f"  wrote   {write.get('name')} ({write.get('type')}): {staged / folder}")
 
 
+def version_notice(root: pathlib.Path, args) -> None:
+    """One WARNING line when this kaos-lib is behind, deprecated or unsupported under the platform's metadata. Never
+    refuses and never fails the run. ``--offline`` reads nothing: it uses only what the cache kept."""
+    from .. import addresses, cli, support
+    try:
+        if getattr(args, "offline", False):
+            kept = addresses.cached_recommended(pipeline_engine._base_of(root))
+            found = re.search(r"\d+(?:\.\d+)*\S*", kept or "")
+            live = {"version": found.group(0), "supported": ">=0"} if found else None
+        else:
+            live = support.platform_engine_read_once(root).value
+        if live is not None:
+            cli.support_notice(live)
+    except Exception:  # noqa: BLE001 - a notice is advice; it never stops a run
+        pass
+
+
 def run_step(args) -> int:
     """The `kaosctl step run` command. Returns the step's own exit code, or 1 when it could not be started."""
     root = steps.repo_root(args.path)
@@ -353,6 +370,7 @@ def run_step(args) -> int:
             f"step '{step.name}' has no folder {step.folder}/. The folder of a step is steps/ plus the step's name with "
             f"every hyphen written as an underscore. Create {step.folder}/ with a Dockerfile and app/entry.py."
             + (f" There is a folder steps/{step.name}/: rename it to {step.folder}/." if hyphen.is_dir() else ""))
+    version_notice(root, args)
     item = matrix_item(step, getattr(args, "matrix_index", None))
     local = local_dir(root)
     label = step.name if item is None else f"{step.name}.{item['index']}"

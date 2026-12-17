@@ -725,3 +725,62 @@ def test_params_output_is_folder(repo, monkeypatch, capsys):
     assert cli.main(["params", str(repo), "--output", "d"]) == 1
     err = capsys.readouterr().err
     assert "is a folder: give a file name" in err and "--force" not in err
+
+
+def _platform_says(monkeypatch, value, reads=None):
+    from kaos_lib import support
+    reads = [] if reads is None else reads
+
+    def read(root, timeout=3.0):
+        reads.append(root)
+        return support.PlatformRead("no-engine", "https://p.example.test", None, None, value)
+    monkeypatch.setattr(support, "platform_engine_read", read)
+    return reads
+
+
+BEHIND_BLOB = {"version": "9.0.0", "supported": ">=0.3"}
+
+
+def test_step_run_prints_notice_when_behind(repo, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    cap = capsys.readouterr()
+    assert "WARNING:" in cap.err and "kaosctl upgrade" in cap.err and "pip install" not in cap.err
+    assert "exited 0" in cap.out and len(reads) == 1
+
+
+def test_step_run_notice_never_refuses_when_unsupported(repo, monkeypatch, capsys):
+    _platform_says(monkeypatch, {"version": "9.0.0", "supported": ">=8"})
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "WARNING:" in capsys.readouterr().err
+
+
+def test_step_run_notice_is_silent_when_current_or_unreachable(repo, monkeypatch, capsys):
+    _platform_says(monkeypatch, {"version": "0.5.0", "supported": ">=0.3"})
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "WARNING" not in capsys.readouterr().err
+    _platform_says(monkeypatch, None)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "WARNING" not in capsys.readouterr().err
+
+
+def test_step_run_reads_the_platform_once_for_the_notice_and_the_engine(repo, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    monkeypatch.setattr(pipeline_engine, "resolve_pin", real_resolve_pin)
+    monkeypatch.setattr(run.pipeline_engine, "ensure", lambda *a, **k: None)
+    cli.main(["step", "run", "data-summary", str(repo)])    # no engine published: composing stops, after one read
+    assert len(reads) == 1
+
+
+def test_step_run_with_params_file_reads_once_for_the_notice(repo, tmp_path, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    p = tmp_path / "p.yaml"
+    p.write_text("summary:\n  label: mine\ndata:\n  seed: 9\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--params-file", str(p)]) == 0
+    assert "kaosctl upgrade" in capsys.readouterr().err and len(reads) == 1
+
+
+def test_step_run_offline_prints_no_notice_from_the_network(repo, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
+    assert reads == [] and "WARNING" not in capsys.readouterr().err

@@ -70,11 +70,17 @@ def _support_gate(client: LakeFS, write: bool) -> None:
     live = support.from_lakefs(client)
     fallback = None if live is not None else (
         channel.public_release(channel.channel_of_version(__version__)) or support.packaged())
-    result = support.check(__version__, live if live is not None else fallback)
+    support_notice(live if live is not None else fallback, write and live is not None)
+
+
+def support_notice(live, write: bool = False) -> None:
+    """Print the version notice for this kaos-lib under the platform's ``live`` metadata (nothing for a current one).
+    With ``write``, an unsupported verdict raises instead (data-changing commands)."""
+    result = support.check(__version__, live)
     if result["verdict"] == support.CURRENT:
         return
     fix = f" Fix: {result['fix']}" if result["fix"] else ""
-    if write and live is not None and result["verdict"] == support.UNSUPPORTED:
+    if write and result["verdict"] == support.UNSUPPORTED:
         raise UnsupportedVersion(f"{result['message']}; commands that change data are refused.{fix}")
     print(f"WARNING: {result['message']}.{fix}", file=sys.stderr)
 
