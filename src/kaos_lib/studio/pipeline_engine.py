@@ -1,17 +1,27 @@
 """The platform's pipeline engine on this machine: the same release the platform's CI renders and composes with.
 
 Why: an app holds `pipeline.py`, `config/` and `steps/`, and no copy of the engine. To render the pipeline or compose
-the parameters locally exactly as CI does, kaosctl fetches the engine release the platform pinned for the app, checks
-its SHA-256, and installs it into `.kaos/engine/.venv` inside the repository (git-ignored). Nothing is installed
-outside the repository and nothing is run from the app's own folders as engine code.
+the parameters locally exactly as CI does, kaosctl fetches the engine release the platform publishes, checks its
+SHA-256, and installs it into `.kaos/engine/.venv` inside the repository (git-ignored). Nothing is installed outside
+the repository and nothing is run from the app's own folders as engine code.
 
-Which engine, first that exists: `--engine-wheel URL#sha256=<64 hex>`, `$KAOS_ENGINE_WHEEL` (same form), the
-`engine:` block of the platform's pipeline-context file (`--context`): `wheel` and `wheelSha256`, then the `engine`
-block of this kaos-lib release's own `_release.json` (`wheel`, `sha256`, `version`) when the release names one. A wheel
-without a SHA-256 is refused: the checksum is what makes a download the platform's release.
+Which engine, first that exists:
+1. `--engine-wheel URL#sha256=<64 hex>`;
+2. `$KAOS_ENGINE_WHEEL` (same form);
+3. the `engine:` block of the platform's pipeline-context file (`--context`, or a ConfigMap wrapping it): `wheel` and
+   `wheelSha256`. A file with no such block falls through;
+4. the platform's own: the `engine` block of its `kaos_lib_support` (`/kaos/v1/ui`), for the platform named by the
+   app's `.kubecore/dataset-config.yaml` (or `$LAKEFS_ENDPOINT`). It is installed by itself only for a platform this
+   machine signed in to (`kaosctl login`). A read under 10 minutes old is reused; when the platform cannot be reached
+   (or with `--offline`) the engine it last published is used, for that platform only. A platform that answers and
+   names no engine stops here;
+5. the `engine` block of this kaos-lib release's own `_release.json` (`wheel`, `sha256`, `version`) when it names one.
+
+A wheel without a SHA-256 is refused: the checksum is what makes a download the platform's release.
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import os
 import pathlib
@@ -24,6 +34,7 @@ from urllib.parse import urlsplit
 import requests
 import yaml
 
+from .. import addresses, support
 from ..errors import KaosLibError
 from . import envallow, proc, pyenv
 from .constants import VENV_DIR
@@ -39,10 +50,10 @@ RAW_TEMPLATE = "out/raw-workflow-template.yaml"
 _SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 _WHEEL_RE = re.compile(r"^[A-Za-z0-9_.+-]+\.whl$")
 
-HOW_TO_PIN = ("This kaos-lib release names no engine of its own. Ask your platform team for the engine release and give it: "
-              "--engine-wheel 'URL#sha256=<checksum>' or $%s (or --context <pipeline-context.yaml>, the platform's file "
-              "for your app, which has an `engine:` block). Without it, the check of your pull request renders the "
-              "pipeline for you." % WHEEL_ENV)
+HOW_TO_PIN = ("no pipeline engine: run `kaosctl login` for your platform once (it names its engine), or give "
+              "--engine-wheel / $%s, or write a params.yaml and pass --params-file." % WHEEL_ENV)
+SUPPORTED_INTERFACES = {1}             # the engine-kaosctl contracts this kaosctl speaks (the operator's EngineInterface)
+FRESH = dt.timedelta(minutes=10)       # a platform read younger than this is reused with no network call
 
 
 @dataclass(frozen=True)
@@ -83,6 +94,10 @@ def _context_pin(path: Optional[str]) -> Optional[EnginePin]:
         return None
     try:
         doc = yaml.safe_load(pathlib.Path(path).read_text(encoding="utf-8")) or {}
+        if isinstance(doc, dict) and doc.get("kind") == "ConfigMap" and isinstance(doc.get("data"), dict):
+            data = doc["data"]                      # the ConfigMap the platform keeps it in, as lint reads it
+            key = "context.yaml" if "context.yaml" in data else next(iter(data), None)
+            doc = (yaml.safe_load(data[key]) if key else {}) or {}
     except (OSError, yaml.YAMLError) as exc:
         raise KaosLibError(f"cannot read the context file {path}: {exc}") from None
     block = doc.get("engine") if isinstance(doc, dict) else None
@@ -95,10 +110,85 @@ def _context_pin(path: Optional[str]) -> Optional[EnginePin]:
                     str(block.get("version") or ""))
 
 
+def _host(base: str) -> str:
+    return urlsplit(base).netloc or base
+
+
+def _base_of(root: pathlib.Path) -> Optional[str]:
+    from ..config import resolve_endpoint
+    try:
+        return resolve_endpoint(None, str(root))
+    except KaosLibError:
+        return None
+
+
+def _seen_at(seen: str) -> Optional[dt.datetime]:
+    try:
+        when = dt.datetime.fromisoformat(seen)
+    except (TypeError, ValueError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)
+
+
+def _kept(base: Optional[str]) -> Optional[tuple]:
+    """(engine, seen) kept for exactly this platform, only when this machine signed in to it."""
+    return addresses.cached_engine(base) if base and addresses.signed_in(base) else None
+
+
+def _engine_pin(base: str, engine: dict) -> EnginePin:
+    """The pin of the platform's engine block, once kaosctl knows it speaks the engine's interface."""
+    try:
+        interface = int(engine.get("interface", 1))
+    except (TypeError, ValueError):
+        interface = -1
+    if interface not in SUPPORTED_INTERFACES:
+        raise KaosLibError("the platform's engine needs a newer kaosctl: run `kaosctl upgrade` (or pass --params-file)")
+    pin = _checked(str(engine.get("wheel") or ""), str(engine.get("sha256") or ""),
+                   f"the platform at {_host(base)}", str(engine.get("version") or ""))
+    if addresses.engine_used(base, pin.sha256):
+        print(f"engine {pin.version or pin.wheel_name} from the platform at {_host(base)}", file=sys.stderr)
+    return pin
+
+
+def _platform_pin(root: pathlib.Path, offline: bool = False,
+                  reader: Callable = support.platform_engine_read_once) -> Optional[EnginePin]:
+    """The engine the app's platform publishes (see the module text), None when there is none to use, or
+    KaosLibError when the platform answers in a way that must stop the run."""
+    base = _base_of(root)
+    kept = _kept(base)
+    if kept:
+        when = _seen_at(kept[1])
+        if offline or (when and dt.timedelta(0) <= addresses.now() - when < FRESH):
+            if offline:
+                print(f"NOTE: --offline; using the engine {kept[0].get('version') or '?'} the platform at "
+                      f"{_host(base)} published, kept {kept[1]}", file=sys.stderr)
+            return _engine_pin(base, kept[0])
+    if offline:
+        return None
+    read = reader(root)
+    if read.state == support.UNREACHABLE:
+        base = read.base or base
+        kept = _kept(base)
+        if not kept:
+            return None
+        print(f"NOTE: platform {_host(base)} not reachable; using its engine {kept[0].get('version') or '?'} "
+              f"kept {kept[1]}", file=sys.stderr)
+        return _engine_pin(base, kept[0])
+    if read.state == support.NO_ENGINE:
+        addresses.mark_engine_cleared(read.base)
+        raise KaosLibError(f"your platform at {_host(read.base)} does not publish its pipeline engine yet: give "
+                           f"--engine-wheel / ${WHEEL_ENV}, or write a params.yaml and pass --params-file")
+    if not addresses.signed_in(read.base):
+        raise KaosLibError(f"the platform at {_host(read.base)} names engine {read.engine.get('version') or '?'}; run "
+                           "`kaosctl login` for this platform to use it (or pass --params-file)")
+    addresses.save_platform(read.base, read.value if isinstance(read.value, dict) else {"engine": read.engine},
+                            make_last=False)
+    return _engine_pin(read.base, read.engine)
+
+
 def _release_pin() -> Optional[EnginePin]:
     """The engine this kaos-lib release names in its own `_release.json` (`engine`: `wheel`, `sha256`, `version`), or
     None when it names none (the case until the release process fills it)."""
-    from .. import support
     block = (support.packaged() or {}).get("engine")
     if not isinstance(block, dict) or not block.get("wheel"):
         return None
@@ -106,7 +196,9 @@ def _release_pin() -> Optional[EnginePin]:
                     str(block.get("version") or ""))
 
 
-def resolve_pin(flag: Optional[str] = None, context: Optional[str] = None, environ=None) -> EnginePin:
+def resolve_pin(flag: Optional[str] = None, context: Optional[str] = None, environ=None,
+                root: Optional[pathlib.Path] = None, offline: bool = False,
+                reader: Optional[Callable] = None) -> EnginePin:
     """Choose the engine release (see the module text for the order); KaosLibError says how to give one."""
     environ = os.environ if environ is None else environ
     if flag:
@@ -116,12 +208,14 @@ def resolve_pin(flag: Optional[str] = None, context: Optional[str] = None, envir
     found = _context_pin(context)
     if found:
         return found
-    if not context and (named := _release_pin()):
+    if root is not None:
+        found = _platform_pin(pathlib.Path(root), offline, reader or support.platform_engine_read_once)
+        if found:
+            return found
+    named = _release_pin()
+    if named:
         return named
-    if context:
-        raise KaosLibError(f"the context file {context} has no `engine:` block with a wheel: the platform has not "
-                           "pinned an engine for this app yet. " + HOW_TO_PIN)
-    raise KaosLibError("no pipeline engine was given. " + HOW_TO_PIN)
+    raise KaosLibError(HOW_TO_PIN)
 
 
 def engine_home(root: pathlib.Path) -> pathlib.Path:
@@ -256,7 +350,7 @@ def run_render(args) -> int:
     root = steps.repo_root(args.path)
     if not (root / "pipeline.py").is_file():
         raise KaosLibError(f"{root} has no pipeline.py.")
-    pin = resolve_pin(args.engine_wheel, args.context)
+    pin = resolve_pin(args.engine_wheel, args.context, root=root, offline=getattr(args, "offline", False))
     py = ensure(root, pin, pyenv.find_uv())
     profile = profile_of(root, args.profile)
     print(f"Rendering pipeline.py with the platform engine {pin.version or pin.wheel_name} (profile {profile}) ...")

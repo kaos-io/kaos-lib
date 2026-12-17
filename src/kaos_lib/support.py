@@ -23,6 +23,8 @@ import json
 import os
 import pathlib
 import sys
+from collections import namedtuple
+from types import SimpleNamespace
 from typing import Optional, Union
 
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
@@ -104,7 +106,7 @@ def check(installed: str, support_json: Union[str, dict, None], today: Optional[
         return _result(UNKNOWN, f"cannot tell whether kaos-lib {installed} is supported: "
                                 f"malformed support metadata ({exc.__class__.__name__}: {exc})")
     migration = str(support_json.get("migration") or "")
-    upgrade = f"pip install --upgrade 'kaos-lib>={newest}'" + (f" (migration: {migration})" if migration else "")
+    upgrade = "run `kaosctl upgrade`" + (f" (migration: {migration})" if migration else "")
     if supported.contains(mine, prereleases=True):
         if mine >= newest:
             return _result(CURRENT, f"kaos-lib {mine} is current")
@@ -138,6 +140,83 @@ def from_lakefs(client) -> Union[str, dict, None]:
         return value if isinstance(value, (str, dict)) else None   # a malformed value is check()'s "unknown"
     except Exception:  # noqa: BLE001 - offline or an older kaos-lake: the caller falls back, never fails
         return None
+
+
+def _client(url: Optional[str] = None, start: Optional[str] = None):
+    """A client for the platform's lakeFS: signed in when this machine is, else the same address with no credential."""
+    import requests
+
+    from .config import resolve_endpoint
+    from .errors import AuthError
+    from .lakefs import LakeFS
+    try:
+        return LakeFS.connect(url, start)
+    except AuthError:
+        return SimpleNamespace(base_url=resolve_endpoint(url, start), session=requests.Session())
+
+
+def platform_support(url: Optional[str] = None):
+    """(platform base URL, its kaos_lib_support value or None). Signed out: the same read without a credential."""
+    client = _client(url)
+    return client.base_url, from_lakefs(client)
+
+
+UNREACHABLE, NO_ENGINE, ENGINE = "unreachable", "no-engine", "engine"
+PlatformRead = namedtuple("PlatformRead", "state base engine addresses value")
+
+
+def platform_engine_read(root: pathlib.Path, timeout: float = 3.0) -> PlatformRead:
+    """One read of the platform the app at ``root`` belongs to (``/kaos/v1/ui``), telling three answers apart:
+    ``unreachable`` (no endpoint, a network error or timeout, a non-200 answer, a body that is not JSON),
+    ``no-engine`` (it answered with a JSON object and names no pipeline engine) and ``engine``. ``value`` is the
+    whole ``kaos_lib_support`` object (or None), for the version notice: one read per command.
+
+    The endpoint needs no sign-in, so this is ONE plain GET (no credential, no retries) bounded by ``timeout``: an
+    environment credential is never sent to the address a cloned repository names, and an unreachable platform
+    costs at most ``timeout`` seconds."""
+    import requests
+
+    from .config import resolve_endpoint
+    from .errors import KaosLibError
+    try:
+        base = resolve_endpoint(None, str(root))
+    except KaosLibError:
+        return PlatformRead(UNREACHABLE, None, None, None, None)
+    try:
+        with requests.Session() as session:
+            resp = session.get(base + UI_PATH, timeout=timeout, allow_redirects=False)
+            if resp.status_code != 200:
+                return PlatformRead(UNREACHABLE, base, None, None, None)
+            body = resp.json()
+    except (requests.RequestException, ValueError):
+        return PlatformRead(UNREACHABLE, base, None, None, None)
+    if not isinstance(body, dict):   # a captive portal or proxy, not the platform: it must never clear a kept engine
+        return PlatformRead(UNREACHABLE, base, None, None, None)
+    value = body.get(UI_KEY)
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    if not isinstance(value, dict):
+        return PlatformRead(NO_ENGINE, base, None, None, None)
+    engine = value.get("engine")
+    found = value.get("addresses") if isinstance(value.get("addresses"), dict) else None
+    if isinstance(engine, dict) and engine.get("wheel"):
+        return PlatformRead(ENGINE, base, engine, found, value)
+    return PlatformRead(NO_ENGINE, base, None, found, value)
+
+
+_READS: dict = {}
+
+
+def platform_engine_read_once(root: pathlib.Path, timeout: float = 3.0) -> PlatformRead:
+    """``platform_engine_read``, once per process and per app folder: the version notice and the engine choice of one
+    command share one read."""
+    key = str(pathlib.Path(root).resolve())
+    if key not in _READS:
+        _READS[key] = platform_engine_read(root, timeout)
+    return _READS[key]
 
 
 def _tag_mlflow(verdict: str) -> None:

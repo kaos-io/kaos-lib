@@ -30,7 +30,7 @@ def test_current_at_or_above_the_newest_release(installed):
 def test_behind_when_older_but_supported():
     got = verdict("0.3.2")
     assert got["verdict"] == "behind" and "0.4.0 is available" in got["message"]
-    assert "pip install --upgrade 'kaos-lib>=0.4.0'" in got["fix"] and "https://example.test/migrate" in got["fix"]
+    assert got["fix"] == "run `kaosctl upgrade` (migration: https://example.test/migrate)"
 
 
 def test_prerelease_counts_as_its_version():
@@ -83,7 +83,7 @@ def test_unsupported_outside_supported_and_any_deprecated_range():
 
 def test_no_migration_link_keeps_the_fix_short():
     got = verdict("0.3.0", dict(POLICY, migration=""))
-    assert got["fix"] == "pip install --upgrade 'kaos-lib>=0.4.0'"
+    assert got["fix"] == "run `kaosctl upgrade`"
 
 
 def test_json_string_input_is_parsed():
@@ -283,7 +283,7 @@ def test_cli_read_warns_when_unsupported(capsys, cli_on_fake):
     cli_on_fake.kaos[support.UI_PATH] = (200, {"kaos_lib_support": UNSUPPORTED_FOR_020})
     code, out, err = run(capsys, "dataset", "list")
     assert code == 0 and "dataset-default" in out
-    assert "WARNING: kaos-lib 0.2.0 is unsupported" in err and "Fix: pip install --upgrade" in err
+    assert "WARNING: kaos-lib 0.2.0 is unsupported" in err and "Fix: run `kaosctl upgrade`" in err
 
 
 @pytest.mark.parametrize("argv", [
@@ -405,3 +405,169 @@ def test_an_app_of_the_old_line_is_told_to_create_it_again_from_the_template():
     with pytest.raises(UnsupportedVersion) as err:
         support.at_step_start("0.4.0", env_with(support.packaged()))
     assert str(err.value).endswith(OLD_APP) and "migrat" not in str(err.value)
+
+
+# ------------------------------------------------------------------ the platform's engine (kaos#3141)
+class _Resp:
+    def __init__(self, status=200, body=None, text=None):
+        self.status_code, self._body, self._text = status, body, text
+
+    def json(self):
+        if self._text is not None:
+            return json.loads(self._text)
+        return self._body
+
+
+@pytest.fixture
+def ui(monkeypatch):
+    """Answers GET <base>/kaos/v1/ui with what the test puts in ``ui.answer``; records the URLs asked."""
+    import requests
+    state = types.SimpleNamespace(answer=_Resp(200, {}), asked=[])
+
+    def get(self, url, **kwargs):
+        state.asked.append((url, kwargs))
+        if isinstance(state.answer, Exception):
+            raise state.answer
+        return state.answer
+    monkeypatch.setattr(requests.Session, "get", get)
+    return state
+
+
+def app_root(tmp_path, base="https://lakefs.app.example.test"):
+    root = tmp_path / "app"
+    (root / ".kubecore").mkdir(parents=True)
+    (root / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    return root
+
+
+ENGINE_BLOCK = {"version": "0.7.0", "wheel": "https://p.example.test/e-0.7.0-py3-none-any.whl",
+                "sha256": "a" * 64, "interface": 1}
+
+
+def test_endpoint_from_app_root(tmp_path, monkeypatch, ui):
+    root = app_root(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    ui.answer = _Resp(200, {support.UI_KEY: dict(POLICY, engine=ENGINE_BLOCK, addresses={"index_url": "https://i/"})})
+    read = support.platform_engine_read(root)
+    assert ui.asked[0][0] == "https://lakefs.app.example.test/kaos/v1/ui" and ui.asked[0][1]["timeout"] == 3.0
+    assert (read.state, read.base, read.engine) == ("engine", "https://lakefs.app.example.test", ENGINE_BLOCK)
+    assert read.addresses == {"index_url": "https://i/"} and read.value["version"] == "0.4.0"
+    monkeypatch.setenv("LAKEFS_ENDPOINT", "https://override.example.test/")
+    assert support.platform_engine_read(root).base == "https://override.example.test", "LAKEFS_ENDPOINT still wins"
+
+
+def test_platform_engine_read_tells_the_three_states_apart(tmp_path, ui):
+    import requests
+    root = app_root(tmp_path)
+    ui.answer = _Resp(200, {support.UI_KEY: json.dumps(POLICY)})
+    read = support.platform_engine_read(root)
+    assert (read.state, read.engine, read.value) == ("no-engine", None, POLICY)
+    ui.answer = _Resp(200, {})
+    assert support.platform_engine_read(root).state == "no-engine"
+    for answer in (_Resp(503, {}), _Resp(200, text="<html>"), requests.ConnectTimeout("slow")):
+        ui.answer = answer
+        read = support.platform_engine_read(root)
+        assert (read.state, read.base, read.value) == ("unreachable", "https://lakefs.app.example.test", None)
+    assert support.platform_engine_read(tmp_path / "nowhere").state == "unreachable"
+
+
+def test_platform_engine_read_sends_no_credential_and_does_not_retry(tmp_path, monkeypatch):
+    """/kaos/v1/ui needs no sign-in: the read never uses the signed-in lakeFS session (its credential, its retries)."""
+    import requests
+
+    from kaos_lib.lakefs import LakeFS
+    root = app_root(tmp_path)
+    monkeypatch.setenv("LAKEFS_BEARER_TOKEN", "secret-token")
+    monkeypatch.setenv("LAKEFS_ACCESS_KEY", "AKIA")
+    monkeypatch.setenv("LAKEFS_SECRET_KEY", "shh")
+
+    def no_connect(*args, **kwargs):
+        raise AssertionError("platform_engine_read must not open the signed-in lakeFS session")
+    monkeypatch.setattr(LakeFS, "connect", classmethod(no_connect))
+    seen = []
+
+    def get(self, url, **kwargs):
+        seen.append((self, url, kwargs))
+        return _Resp(200, {support.UI_KEY: dict(POLICY, engine=ENGINE_BLOCK)})
+    monkeypatch.setattr(requests.Session, "get", get)
+    read = support.platform_engine_read(root)
+    assert read.state == "engine" and len(seen) == 1
+    session, url, kwargs = seen[0]
+    assert url == "https://lakefs.app.example.test/kaos/v1/ui" and kwargs["timeout"] == 3.0
+    assert "Authorization" not in session.headers and "Authorization" not in (kwargs.get("headers") or {})
+    assert session.auth is None and kwargs.get("auth") is None
+    assert all(adapter.max_retries.total == 0 for adapter in session.adapters.values()), "one GET, no retries"
+
+
+def test_an_unreachable_platform_is_one_try_of_at_most_3_seconds(tmp_path, monkeypatch):
+    """Signed in and offline: one connection attempt with the 3 s timeout and no Authorization on the wire (the
+    signed-in session retried five times with backoff: 15 s or more). Faked below urllib3's retry loop; no socket."""
+    import time
+
+    import requests
+    from urllib3.connectionpool import HTTPConnectionPool
+    from urllib3.exceptions import NewConnectionError
+    from urllib3.util import retry as urllib3_retry
+    root = app_root(tmp_path)
+    monkeypatch.setenv("LAKEFS_BEARER_TOKEN", "secret-token")
+    tries, sleeps = [], []
+
+    def refused(pool, conn, method, url, **kwargs):
+        tries.append((url, dict(kwargs.get("headers") or {}), kwargs.get("timeout")))
+        raise NewConnectionError(conn, "connection refused")
+    monkeypatch.setattr(HTTPConnectionPool, "_make_request", refused)
+    monkeypatch.setattr(urllib3_retry.time, "sleep", sleeps.append)
+    started = time.monotonic()
+    read = support.platform_engine_read(root)
+    assert read.state == "unreachable" and time.monotonic() - started < 3.0
+    assert len(tries) == 1 and sleeps == [], f"one GET, no retries: {len(tries)} tries, sleeps {sleeps}"
+    assert "Authorization" not in tries[0][1]
+    for failure in (requests.ConnectTimeout("slow"), requests.ReadTimeout("slow"), requests.ConnectionError("down")):
+        calls = []
+
+        def get(self, url, _failure=failure, **kwargs):
+            calls.append(kwargs["timeout"])
+            raise _failure
+        monkeypatch.setattr(requests.Session, "get", get)
+        assert support.platform_engine_read(root).state == "unreachable" and calls == [3.0]
+
+
+def test_a_200_answer_that_is_not_a_json_object_is_unreachable(tmp_path, ui):
+    """A captive portal or a proxy answering JSON is not the platform: it must never clear a kept engine."""
+    root = app_root(tmp_path)
+    for body in ([], "portal", 1, None):
+        ui.answer = _Resp(200, body)
+        read = support.platform_engine_read(root)
+        assert (read.state, read.engine, read.value) == ("unreachable", None, None), body
+    ui.answer = _Resp(200, {"other": 1})
+    assert support.platform_engine_read(root).state == "no-engine", "an object without the key is the platform"
+
+
+def test_support_import_stays_light():
+    import subprocess
+    out = subprocess.run([sys.executable, "-I", "-c", "import kaos_lib, sys; print('requests' in sys.modules)"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "False", "importing kaos_lib (every step) must not import requests"
+
+
+def test_platform_support_moved_with_an_alias():
+    assert cli._platform_support is support.platform_support
+
+
+@pytest.mark.parametrize("installed", ["0.3.2", "0.2.5", "0.1.0"])
+def test_fix_says_kaosctl_upgrade(installed):
+    for meta in (POLICY, {k: v for k, v in POLICY.items() if k != "migration"}):
+        got = verdict(installed, meta)
+        assert got["verdict"] in ("behind", "deprecated", "unsupported")
+        assert "kaosctl upgrade" in got["fix"] and "pip install" not in got["fix"]
+
+
+def test_no_pip_install_hint_in_source():
+    import pathlib
+    root = pathlib.Path(kaos_lib.__file__).resolve().parents[2]
+    found = [str(p) for folder in ("src", "docs") for p in (root / folder).rglob("*")
+             if p.is_file() and p.suffix in (".py", ".md", ".yaml", ".txt", ".json")
+             and p != pathlib.Path(__file__).resolve() and "pip install --upgrade 'kaos-lib" in p.read_text(errors="ignore")]
+    assert found == []

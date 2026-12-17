@@ -16,7 +16,7 @@ import pathlib
 import re
 import shutil
 import sys
-from typing import Optional
+from typing import Iterable, Optional
 
 import yaml
 
@@ -65,7 +65,7 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
     return py
 
 
-def compose_params(root: pathlib.Path, args, local: pathlib.Path) -> str:
+def compose_params(root: pathlib.Path, args, local: pathlib.Path, note_existing: bool = True) -> str:
     """The composed params.yaml text: `--params-file`, else the platform's pipeline engine (fetched, checked and run
     as `kaosctl render` does)."""
     if args.params_file:
@@ -74,15 +74,76 @@ def compose_params(root: pathlib.Path, args, local: pathlib.Path) -> str:
         except OSError as exc:
             raise KaosLibError(f"cannot read --params-file {args.params_file}: {exc.strerror or exc}") from None
     try:
-        pin = pipeline_engine.resolve_pin(getattr(args, "engine_wheel", None), args.context)
+        pin = pipeline_engine.resolve_pin(getattr(args, "engine_wheel", None), args.context, root=root,
+                                          offline=getattr(args, "offline", False))
     except KaosLibError as exc:
-        raise KaosLibError("To run with the settings you have, write a params.yaml (a section per config file the step "
-                           "reads, e.g. `prepare:` with `min_bytes: 1` below it) and pass --params-file params.yaml. "
-                           "Composing the settings from config/ needs the platform's pipeline-context file for your "
-                           f"app, which you do not make yourself. {exc}") from None
+        raise KaosLibError(f"cannot compose the settings from config/: {exc}") from None
     py = pipeline_engine.ensure(root, pin, pyenv.find_uv())
     profile = pipeline_engine.profile_of(root, getattr(args, "profile", None))
-    return pipeline_engine.compose(root, py, profile, list(args.override), local / "params.yaml")
+    text = pipeline_engine.compose(root, py, profile, list(args.override), local / "params.yaml")
+    print(f"settings composed from config/ with engine {getattr(pin, 'version', '') or '?'} "
+          f"({getattr(pin, 'source', '')})", file=sys.stderr)
+    if note_existing and (root / "params.yaml").is_file():
+        print("NOTE: params.yaml in the app folder is not used: the settings are composed from config/. To run with "
+              "that file instead, pass --params-file params.yaml.", file=sys.stderr)
+    return text
+
+
+def write_params(args) -> int:
+    """The `kaosctl params` command: write the composed settings to a file you can read and edit. `???` values do
+    not stop it (they are listed in a NOTE); the existing-params.yaml NOTE is left out, as the file is the output."""
+    root = steps.repo_root(args.path)
+    target = pathlib.Path(args.output)
+    if not target.is_absolute():
+        target = root / target
+    if target.is_dir():
+        raise KaosLibError(f"--output {args.output} is a folder: give a file name.")
+    if target.exists() and not args.force:
+        raise KaosLibError(f"{args.output} already exists: pass --force to overwrite it, or --output to write elsewhere.")
+    text = compose_params(root, args, local_dir(root), note_existing=False)
+    try:
+        params = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        raise KaosLibError(f"the composed parameters are not YAML ({exc}).") from None
+    if not isinstance(params, dict):
+        raise KaosLibError("the composed parameters are not a mapping.")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    except OSError as exc:
+        raise KaosLibError(f"cannot write {args.output}: {exc.strerror or exc}") from None
+    gaps = missing_values(params, [s for s in params if s not in PLATFORM_SECTIONS])
+    shown = str(target)
+    if not pathlib.Path(args.output).is_absolute():
+        rel = os.path.relpath(target)
+        if not rel.startswith(os.pardir):
+            shown = rel
+    print(f"wrote {shown} ({len(params)} sections)")
+    print(f"use it with: kaosctl step run <step> --params-file {shown}")
+    if gaps:
+        print(f"NOTE: {', '.join(gaps)} have no default in config/: fill them in the file or give --set <key>=<value>.",
+              file=sys.stderr)
+    return 0
+
+
+def missing_values(params: dict, sections: Iterable[str]) -> list:
+    """The dotted keys under the given top-level sections whose value is exactly "???" (a list index is written `.N`)."""
+    found: list = []
+
+    def walk(value, path):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, f"{path}.{key}")
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f"{path}.{index}")
+        elif value == "???":
+            found.append(path)
+
+    for section in sections:
+        if section in params:
+            walk(params[section], str(section))
+    return found
 
 
 def _dataset_of(params: dict, name: str) -> tuple:
@@ -282,6 +343,32 @@ def print_result(step: steps.StepInfo, work: pathlib.Path, results: pathlib.Path
         print(f"  wrote   {write.get('name')} ({write.get('type')}): {staged / folder}")
 
 
+def version_notice(root: pathlib.Path, args) -> None:
+    """One WARNING line when this kaos-lib is behind, deprecated or unsupported under the platform's metadata. Never
+    refuses and never fails the run. The support fields the platform published are kept with the address cache: while
+    they are less than ten minutes old (and with ``--offline``, at any age) they are used and nothing is read. Otherwise
+    the platform is read once (shared with the engine choice) and the fields are kept again."""
+    from .. import addresses, cli, support
+    try:
+        base = pipeline_engine._base_of(root)
+        kept = addresses.cached_support(base) if base else None
+        offline = getattr(args, "offline", False)
+        live = None
+        if kept:
+            when = pipeline_engine._seen_at(kept[1])
+            if offline or (when and datetime.timedelta(0) <= addresses.now() - when < pipeline_engine.FRESH):
+                live = kept[0]
+        if live is None and not offline:
+            read = support.platform_engine_read_once(root)
+            live = read.value
+            if isinstance(live, dict) and read.base:
+                addresses.save_platform(read.base, live, make_last=False)
+        if live is not None:
+            cli.support_notice(live)
+    except Exception:  # noqa: BLE001 - a notice is advice; it never stops a run
+        pass
+
+
 def run_step(args) -> int:
     """The `kaosctl step run` command. Returns the step's own exit code, or 1 when it could not be started."""
     root = steps.repo_root(args.path)
@@ -292,8 +379,8 @@ def run_step(args) -> int:
             f"step '{step.name}' has no folder {step.folder}/. The folder of a step is steps/ plus the step's name with "
             f"every hyphen written as an underscore. Create {step.folder}/ with a Dockerfile and app/entry.py."
             + (f" There is a folder steps/{step.name}/: rename it to {step.folder}/." if hyphen.is_dir() else ""))
+    version_notice(root, args)
     item = matrix_item(step, getattr(args, "matrix_index", None))
-    py = ensure_environment(step, args)
     local = local_dir(root)
     label = step.name if item is None else f"{step.name}.{item['index']}"
     work, staged, results = local / "work" / label, local / "staged", local / "results"
@@ -306,6 +393,12 @@ def run_step(args) -> int:
         raise KaosLibError(f"the composed parameters are not YAML ({exc}).") from None
     if not isinstance(params, dict):
         raise KaosLibError("the composed parameters are not a mapping.")
+    if not args.params_file:
+        gaps = missing_values(params, [s for s in step.reads if s not in PLATFORM_SECTIONS])
+        if gaps:
+            raise KaosLibError(f"{', '.join(gaps)} have no default in config/: give them with "
+                               + ", ".join(f"--set {k}=<value>" for k in gaps))
+    py = ensure_environment(step, args)
     fanned = {s.name: matrix_items(s) for s in steps.discover(root) if s.name in step.needs and s.matrix is not None}
     context = step_context(root, step, params, stage_inputs(step, args, params, staged),
                            upstream_results(step, args, results, fanned), item)

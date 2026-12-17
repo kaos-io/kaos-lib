@@ -296,8 +296,7 @@ def test_should_ask_for_the_engine_or_a_params_file_when_none_is_given(repo, cap
     monkeypatch.delenv("KAOS_ENGINE_WHEEL", raising=False)
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
     err = capsys.readouterr().err
-    assert "no pipeline engine was given" in err and "--context" in err and "pass --params-file" in err
-    assert err.index("--params-file") < err.index("--context") and "pipeline-context" in err
+    assert "no pipeline engine: run `kaosctl login`" in err and "pass --params-file" in err
 
 
 def test_should_take_a_small_sample_of_a_dataset_as_an_input(repo, monkeypatch, capsys):
@@ -563,3 +562,287 @@ def test_a_sample_that_fails_leaves_the_staged_input_as_it_was(repo, images, mon
     assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", "dataset=dataset-empty@v1"]) != 0
     staged = repo / ".kaos/local/staged"
     assert (staged / "dataset/a.jpg").is_file() and not (staged / ".dataset.sampling").exists()
+
+
+# --- compose first, stop on ??? (kaos#3141) ---
+
+def _composing(monkeypatch, text):
+    monkeypatch.setattr(pipeline_engine, "compose", lambda root, py, profile, overrides, output: text)
+
+
+def _record_environment(monkeypatch):
+    calls = []
+    real = run.ensure_environment
+    monkeypatch.setattr(run, "ensure_environment", lambda *a, **k: calls.append(1) or real(*a, **k))
+    return calls
+
+
+def test_missing_values_nested():
+    params = {"train": {"epochs": "???", "opt": {"lr": 0.1, "w": ["???"]}}, "data": {"x": "???"}}
+    assert run.missing_values(params, ["train"]) == ["train.epochs", "train.opt.w.0"]
+
+
+def test_missing_value_outside_reads_ignored(repo, monkeypatch):
+    _composing(monkeypatch, "summary:\n  label: x\ndata:\n  seed: 1\ntrain:\n  epochs: ???\n")
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+
+
+def test_missing_value_stops_run(repo, monkeypatch, capsys):
+    _composing(monkeypatch, "summary:\n  label: x\ndata:\n  seed: ???\ntrain:\n  epochs: ???\n")
+    calls = _record_environment(monkeypatch)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
+    err = capsys.readouterr().err
+    assert "data.seed have no default in config/: give them with --set data.seed=<value>" in err
+    assert "train.epochs" not in err and calls == []
+
+
+def test_compose_before_environment(repo, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise run.KaosLibError("compose broke")
+    monkeypatch.setattr(pipeline_engine, "compose", boom)
+    calls = _record_environment(monkeypatch)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
+    assert "compose broke" in capsys.readouterr().err and calls == []
+
+
+def test_params_file_not_checked_for_missing(repo, tmp_path):
+    p = tmp_path / "p.yaml"
+    p.write_text("summary:\n  label: ???\ndata:\n  seed: 9\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--params-file", str(p)]) == 0
+
+
+def test_params_file_bypasses_engine(repo, tmp_path, monkeypatch):
+    def fail(*a, **k):
+        raise AssertionError("engine resolved")
+    for name in ("resolve_pin", "ensure", "compose"):
+        monkeypatch.setattr(pipeline_engine, name, fail)
+    p = tmp_path / "p.yaml"
+    p.write_text("summary:\n  label: mine\ndata:\n  seed: 9\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--params-file", str(p)]) == 0
+
+
+def test_existing_params_yaml_note(repo, capsys):
+    (repo / "params.yaml").write_text("summary:\n  label: old\n")
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    captured = capsys.readouterr()
+    assert "NOTE" in captured.err and "--params-file params.yaml" in captured.err
+    assert "Data summary" in (repo / ".kaos/local/params.yaml").read_text()
+
+
+def test_compose_passes_root_and_offline(repo, monkeypatch):
+    seen = {}
+    pin = pipeline_engine.EnginePin("https://h/e.whl", "ab", "the platform at https://h", "1.2")
+    monkeypatch.setattr(pipeline_engine, "resolve_pin", lambda *a, **k: seen.update(k) or pin)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
+    assert seen["root"] == repo and seen["offline"] is True
+
+
+def test_host_line_names_engine_version_and_source(repo, monkeypatch, capsys):
+    pin = pipeline_engine.EnginePin("https://h/e.whl", "ab", "the platform at https://h", "1.2")
+    monkeypatch.setattr(pipeline_engine, "resolve_pin", lambda *a, **k: pin)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "settings composed from config/ with engine 1.2 (the platform at https://h)\n" in capsys.readouterr().err
+
+
+def _compose_returns(monkeypatch, text, seen=None):
+    def fake(root, args, local, **kw):
+        if seen is not None:
+            seen.update(kw)
+        return text
+    monkeypatch.setattr(run, "compose_params", fake)
+
+
+def test_params_writes_file(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "train:\n  epochs: 3\n")
+    monkeypatch.chdir(repo)
+    assert cli.main(["params", "."]) == 0
+    assert (repo / "params.yaml").read_text() == "train:\n  epochs: 3\n"
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "wrote params.yaml (1 sections)"
+    assert out[1] == "use it with: kaosctl step run <step> --params-file params.yaml"
+
+
+def test_params_suppresses_existing_file_note(repo, monkeypatch):
+    seen = {}
+    _compose_returns(monkeypatch, "a:\n  b: 1\n", seen)
+    assert cli.main(["params", str(repo), "--output", "o.yaml"]) == 0
+    assert seen == {"note_existing": False} and (repo / "o.yaml").is_file()
+
+
+def test_params_notes_missing_values_and_still_writes(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "data:\n  seed: ???\nplatform:\n  x: ???\n")
+    assert cli.main(["params", str(repo)]) == 0
+    captured = capsys.readouterr()
+    assert "NOTE" in captured.err and "data.seed" in captured.err and "platform.x" not in captured.err
+    assert (repo / "params.yaml").is_file()
+
+
+def test_params_refuses_overwrite(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "new: 1\n")
+    (repo / "params.yaml").write_text("old: 1\n")
+    assert cli.main(["params", str(repo)]) == 1
+    assert "--force" in capsys.readouterr().err
+    assert (repo / "params.yaml").read_text() == "old: 1\n"
+
+
+def test_params_force_overwrites(repo, monkeypatch):
+    _compose_returns(monkeypatch, "new: 1\n")
+    (repo / "params.yaml").write_text("old: 1\n")
+    assert cli.main(["params", str(repo), "--force"]) == 0
+    assert (repo / "params.yaml").read_text() == "new: 1\n"
+
+
+def test_params_absolute_output(repo, monkeypatch, tmp_path):
+    _compose_returns(monkeypatch, "new: 1\n")
+    target = tmp_path / "elsewhere.yaml"
+    assert cli.main(["params", str(repo), "--output", str(target)]) == 0
+    assert target.read_text() == "new: 1\n"
+
+
+def test_params_parser_has_set_and_output():
+    args = cli.build_parser().parse_args(["params", "--set", "a=1", "--output", "x.yaml"])
+    assert args.override == ["a=1"] and args.output == "x.yaml" and args.params_file is None
+
+
+def test_params_paths_reachable_from_cwd(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "a:\n  b: 1\n")
+    monkeypatch.chdir(repo.parent)
+    assert cli.main(["params", repo.name]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"wrote {repo.name}/params.yaml (1 sections)"
+    assert out[1].endswith(f"--params-file {repo.name}/params.yaml")
+
+
+def test_params_real_compose_no_existing_note(repo, monkeypatch, capsys):
+    (repo / "params.yaml").write_text("old: 1\n")
+    assert cli.main(["params", str(repo), "--force"]) == 0
+    assert "NOTE: params.yaml" not in capsys.readouterr().err
+
+
+def test_params_output_is_folder(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "a: 1\n")
+    (repo / "d").mkdir()
+    assert cli.main(["params", str(repo), "--output", "d"]) == 1
+    err = capsys.readouterr().err
+    assert "is a folder: give a file name" in err and "--force" not in err
+
+
+@pytest.fixture(autouse=True)
+def _fresh_reads():
+    from kaos_lib import support
+    support._READS.clear()
+    yield
+    support._READS.clear()
+
+
+def _platform_says(monkeypatch, value, reads=None):
+    from kaos_lib import support
+    reads = [] if reads is None else reads
+
+    def read(root, timeout=3.0):
+        reads.append(root)
+        return support.PlatformRead("no-engine", "https://p.example.test", None, None, value)
+    monkeypatch.setattr(support, "platform_engine_read", read)
+    return reads
+
+
+BEHIND_BLOB = {"version": "9.0.0", "supported": ">=0.3"}
+
+
+def test_step_run_prints_notice_when_behind(repo, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    cap = capsys.readouterr()
+    assert "WARNING:" in cap.err and "kaosctl upgrade" in cap.err and "pip install" not in cap.err
+    assert "exited 0" in cap.out and len(reads) == 1
+
+
+def test_step_run_notice_never_refuses_when_unsupported(repo, monkeypatch, capsys):
+    _platform_says(monkeypatch, {"version": "9.0.0", "supported": ">=8"})
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "WARNING:" in capsys.readouterr().err
+
+
+def test_step_run_notice_is_silent_when_current_or_unreachable(repo, monkeypatch, capsys):
+    _platform_says(monkeypatch, {"version": "0.5.0", "supported": ">=0.3"})
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "WARNING" not in capsys.readouterr().err
+    from kaos_lib import support
+    support._READS.clear()
+    _platform_says(monkeypatch, None)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "WARNING" not in capsys.readouterr().err
+
+
+def test_step_run_reads_the_platform_once_for_the_notice_and_the_engine(repo, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    monkeypatch.setattr(pipeline_engine, "resolve_pin", real_resolve_pin)
+    monkeypatch.setattr(run.pipeline_engine, "ensure", lambda *a, **k: None)
+    cli.main(["step", "run", "data-summary", str(repo)])    # no engine published: composing stops, after one read
+    assert len(reads) == 1
+
+
+def test_step_run_with_params_file_reads_once_for_the_notice(repo, tmp_path, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    p = tmp_path / "p.yaml"
+    p.write_text("summary:\n  label: mine\ndata:\n  seed: 9\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--params-file", str(p)]) == 0
+    assert "kaosctl upgrade" in capsys.readouterr().err and len(reads) == 1
+
+
+def test_step_run_offline_prints_no_notice_from_the_network(repo, monkeypatch, capsys):
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
+    assert reads == [] and "WARNING" not in capsys.readouterr().err
+
+
+def test_a_fresh_cache_gives_the_notice_with_no_read(repo, monkeypatch, capsys):
+    import datetime as dt
+    from kaos_lib import addresses, support
+    base = "https://p.example.test"
+    (repo / ".kubecore").mkdir(exist_ok=True)
+    (repo / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    t0 = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(addresses, "now", lambda: t0)
+    addresses.save_platform(base, BEHIND_BLOB)
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(minutes=5))
+
+    def never(root, timeout=3.0):
+        pytest.fail("the platform was read")
+    monkeypatch.setattr(support, "platform_engine_read", never)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "kaosctl upgrade" in capsys.readouterr().err
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(days=3))    # stale, but --offline uses it
+    assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
+    assert "kaosctl upgrade" in capsys.readouterr().err
+
+
+def test_a_cache_stamp_in_the_future_reads_again(repo, monkeypatch, capsys):
+    import datetime as dt
+    from kaos_lib import addresses
+    base = "https://p.example.test"
+    (repo / ".kubecore").mkdir(exist_ok=True)
+    (repo / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    t0 = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(hours=1))
+    addresses.save_platform(base, {"version": "0.5.0", "supported": ">=0.3"})
+    monkeypatch.setattr(addresses, "now", lambda: t0)
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert len(reads) == 1 and "kaosctl upgrade" in capsys.readouterr().err
+
+
+def test_a_stale_cache_reads_again_and_keeps_the_new_fields(repo, monkeypatch, capsys):
+    import datetime as dt
+    from kaos_lib import addresses
+    base = "https://p.example.test"
+    (repo / ".kubecore").mkdir(exist_ok=True)
+    (repo / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    t0 = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(addresses, "now", lambda: t0)
+    addresses.save_platform(base, {"version": "0.5.0", "supported": ">=0.3"})
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(minutes=11))
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert len(reads) == 1 and "kaosctl upgrade" in capsys.readouterr().err
+    assert addresses.cached_support(base)[0]["version"] == "9.0.0"

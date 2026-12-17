@@ -27,11 +27,17 @@ pytest lists a dot for each test that passes, and one test of `step_tests` is `t
 ## Run steps the way the platform does
 
 `kaosctl step run <step>` starts the step with `python -m app.entry`, in the step's own Python environment. It makes the
-environment when there is none; `kaosctl dev` makes one for every step. The settings come from a file, `params.yaml`, which you save in your app:
+environment when there is none; `kaosctl dev` makes one for every step.
 
-```yaml title="params.yaml"
---8<-- "examples/first-pipeline/try-locally/params.yaml"
+You write no settings file. On every run kaosctl composes the settings from `config/` with the pipeline engine of your
+platform, the same one the platform uses, and prints which engine it used:
+
+```text
+settings composed from config/ with engine 0.5.0 (the platform at example.com)
 ```
+
+Sign in once with `kaosctl login` inside your app folder: kaosctl uses the engine of a platform only after you signed in
+to it. To change a value for one run, give `--set key=value` (for example `--set prepare.min_bytes=100`); repeat the flag for more.
 
 `prepare` reads the folder `toy` of [page 1](run-it.md#put-a-few-files-in-a-dataset). `hello-world` also reads a
 reference dataset, so make a folder of three small files for it first:
@@ -41,8 +47,8 @@ mkdir reference && printf 'a\n' > reference/a.txt && printf 'b\n' > reference/b.
 ```
 
 ```bash
-kaosctl step run prepare --params-file params.yaml --input dataset=./toy
-kaosctl step run hello-world --params-file params.yaml --input reference=./reference
+kaosctl step run prepare --input dataset=./toy
+kaosctl step run hello-world --input reference=./reference
 ```
 
 The output is abridged here:
@@ -75,6 +81,45 @@ kaos-lib 0.5.0rc28 and earlier delete that folder: copy it outside `.kaos/local/
 Nothing is uploaded: outputs
 stay in `.kaos/local/staged/<name>/`. Every flag, and what `--params-file` and `--python` do, is in the
 [Reference](reference.md#kaosctl-step-run).
+
+### See or edit the settings
+
+`kaosctl params` composes the same settings and writes them to a file, `params.yaml` in your app folder, so you can read
+and edit them:
+
+```bash
+kaosctl params
+kaosctl step run prepare --params-file params.yaml --input dataset=./toy
+```
+
+It does not overwrite a file that exists unless you give `--force`; `--output FILE` writes elsewhere. A `params.yaml` in
+your app folder is never used on its own: `kaosctl step run` prints a NOTE and composes from `config/`. Give
+`--params-file params.yaml` to run with it. A file you give with `--params-file` always wins: nothing is composed or
+checked, so no platform is asked.
+
+A value with no default in `config/` is written `???`. If a step reads a section with one, `kaosctl step run` stops before
+it builds the step's environment and names the keys: give them with `--set <key>=<value>`. `kaosctl params` lists them in a NOTE
+and still writes the file.
+
+A settings file you write yourself is optional. This one has the values of the first pipeline, and is what `--params-file`
+takes:
+
+```yaml title="params.yaml (optional)"
+--8<-- "examples/first-pipeline/try-locally/params.yaml"
+```
+
+### Offline, or a platform without an engine
+
+kaosctl asks your platform for its engine, waits 3 seconds, and reuses an answer less than 10 minutes old. When the
+platform cannot be reached it uses the engine that platform published when you last asked, and says so with the date in a
+NOTE. `--offline` skips the network and does the same. This works only for a platform you signed in to with
+`kaosctl login`.
+
+A platform that answers but does not publish its engine yet (for example before its next release) stops the run with a
+message that names `--engine-wheel`. Until it does, ask your platform team for the engine's wheel address and checksum
+and give them as `--engine-wheel 'URL#sha256=...'`, or once for the shell as `KAOS_ENGINE_WHEEL`. Or run with
+`--params-file`. Unset `KAOS_ENGINE_WHEEL` once your platform publishes its engine: while it is set it wins, and your
+local engine can differ from the platform's.
 
 ## Check the pipeline
 

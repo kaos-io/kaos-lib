@@ -14,7 +14,9 @@ KAOS_LIB_HELP = ("the kaos-lib to install, as a pip requirement or the path of a
 CONTEXT_HELP = ("the platform's pipeline-context file: its kaosLib.spec is the kaos-lib the platform's build passes, "
                 "its engine block the pipeline engine the platform renders with")
 ENGINE_WHEEL_HELP = ("the pipeline engine release to use, as its wheel URL with the checksum (default: "
-                     "$KAOS_ENGINE_WHEEL, else the engine block of --context)")
+                     "$KAOS_ENGINE_WHEEL, else the engine block of --context, else the engine your platform publishes)")
+OFFLINE_HELP = ("do not ask the platform for its pipeline engine: use the one it published when this machine last "
+                "asked (kept per platform)")
 PROFILE_HELP = "the engine's config-schema profile (default: yolo for an app with a quantization config, else hera)"
 
 
@@ -64,10 +66,11 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     sp.add_argument("--context", metavar="FILE", help=CONTEXT_HELP)
     sp.add_argument("--engine-wheel", metavar="URL#sha256=HEX", help=ENGINE_WHEEL_HELP)
     sp.add_argument("--profile", choices=pipeline_engine.PROFILES, help=PROFILE_HELP)
+    sp.add_argument("--offline", action="store_true", help=OFFLINE_HELP)
     sp.set_defaults(func=run.run_step)
 
     sp = sub.add_parser("render", help="render pipeline.py with the platform's pipeline engine, as its CI does",
-                        description="Fetch the pipeline engine release the platform pinned for your app (checked by "
+                        description="Fetch the pipeline engine release your platform publishes (checked by "
                                     "its SHA-256), install it into .kaos/engine inside the repository, and render "
                                     "pipeline.py with it. The result is out/raw-workflow-template.yaml. A render "
                                     "that passes here passes in CI.")
@@ -75,7 +78,25 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     sp.add_argument("--context", metavar="FILE", help=CONTEXT_HELP)
     sp.add_argument("--engine-wheel", metavar="URL#sha256=HEX", help=ENGINE_WHEEL_HELP)
     sp.add_argument("--profile", choices=pipeline_engine.PROFILES, help=PROFILE_HELP)
+    sp.add_argument("--offline", action="store_true", help=OFFLINE_HELP)
     sp.set_defaults(func=pipeline_engine.run_render)
+
+    sp = sub.add_parser("params", help="write the settings your steps run with (composed from config/) to a file",
+                        description="Compose the settings from config/ with the platform's pipeline engine, as "
+                                    "`kaosctl step run` does, and write them to a file you can read and edit. Values "
+                                    "with no default (???) are listed, not an error. Run a step with the edited file "
+                                    "using `kaosctl step run <step> --params-file <file>`.")
+    sp.add_argument("path", nargs="?", default=".", help="your app folder (default: the current folder)")
+    sp.add_argument("--set", dest="override", action="append", default=[], metavar="KEY=VALUE",
+                    help="a config override for the composition (Hydra syntax, repeat for more)")
+    sp.add_argument("--output", default="params.yaml", metavar="FILE",
+                    help="where to write (default: params.yaml; a relative path is inside the app folder)")
+    sp.add_argument("--force", action="store_true", help="overwrite the output file if it exists")
+    sp.add_argument("--context", metavar="FILE", help=CONTEXT_HELP)
+    sp.add_argument("--engine-wheel", metavar="URL#sha256=HEX", help=ENGINE_WHEEL_HELP)
+    sp.add_argument("--profile", choices=pipeline_engine.PROFILES, help=PROFILE_HELP)
+    sp.add_argument("--offline", action="store_true", help=OFFLINE_HELP)
+    sp.set_defaults(func=run.write_params, params_file=None)
 
     sp = sub.add_parser("build", help="build a step's image on this machine with the container engine you already have",
                         description="Check the Dockerfile (the Dockerfile doctor), find and verify a container engine "

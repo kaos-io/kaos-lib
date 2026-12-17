@@ -24,7 +24,6 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-import types
 from typing import Optional
 
 import requests
@@ -71,11 +70,17 @@ def _support_gate(client: LakeFS, write: bool) -> None:
     live = support.from_lakefs(client)
     fallback = None if live is not None else (
         channel.public_release(channel.channel_of_version(__version__)) or support.packaged())
-    result = support.check(__version__, live if live is not None else fallback)
+    support_notice(live if live is not None else fallback, write and live is not None)
+
+
+def support_notice(live, write: bool = False) -> None:
+    """Print the version notice for this kaos-lib under the platform's ``live`` metadata (nothing for a current one).
+    With ``write``, an unsupported verdict raises instead (data-changing commands)."""
+    result = support.check(__version__, live)
     if result["verdict"] == support.CURRENT:
         return
     fix = f" Fix: {result['fix']}" if result["fix"] else ""
-    if write and live is not None and result["verdict"] == support.UNSUPPORTED:
+    if write and result["verdict"] == support.UNSUPPORTED:
         raise UnsupportedVersion(f"{result['message']}; commands that change data are refused.{fix}")
     print(f"WARNING: {result['message']}.{fix}", file=sys.stderr)
 
@@ -110,11 +115,12 @@ def _values(args, layout: layouts.Layout) -> dict:
 def cmd_login(args) -> int:
     url = resolve_endpoint(args.url)
     credentials.browser_login(url)
-    try:   # keep what the platform publishes about kaos-lib (its recommendation and addresses) for upgrade and the editor
+    value = None
+    try:   # keep what the platform publishes about kaos-lib (recommendation, addresses, engine) for upgrade and step run
         _, value = _platform_support(url)
-        addresses.save_platform(url, value)
     except KaosLibError:
         pass
+    addresses.save_platform(url, value, login=True)   # signed in: kaosctl may install this platform's engine
     print("Next: kaosctl dataset list")
     return 0
 
@@ -259,13 +265,7 @@ def cmd_validate(args) -> int:
     return EXIT_INVALID_DATASET
 
 
-def _platform_support(url: Optional[str] = None):
-    """(platform base URL, its kaos_lib_support value or None). Signed out: the same read without a credential."""
-    try:
-        client = LakeFS.connect(url)
-    except AuthError:
-        client = types.SimpleNamespace(base_url=resolve_endpoint(url), session=requests.Session())
-    return client.base_url, support.from_lakefs(client)
+_platform_support = support.platform_support   # kept here: its callers and tests know it by this name
 
 
 def version_text() -> str:
