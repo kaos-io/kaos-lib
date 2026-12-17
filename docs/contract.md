@@ -229,7 +229,6 @@ Each row is a limit of today. A row is not a promise that it will go away.
 | a promise for how long finished runs and their step logs are kept | not part of the contract today ([what is kept](data-retention.md#finished-runs-and-their-logs)) | copy what you need into an artifact or a dataset |
 | a `when=` with `<`, `>` or parentheses | refused | compute the value in an earlier step and compare it with `==` |
 | two runs moving the same `latest` at once | the second one moves nothing and fails, naming the dataset | start it again ([when two runs write at once](data-writes.md#when-two-runs-write-at-once)) |
-| composing your settings on your laptop without a file | `kaosctl step run` needs `--params-file` | [Try it locally](try-it-locally.md#run-steps-the-way-the-platform-does) |
 
 What a run keeps and removes, and when, is in [What is kept, and for how long](data-retention.md).
 

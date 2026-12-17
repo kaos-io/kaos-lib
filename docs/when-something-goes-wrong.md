@@ -70,7 +70,15 @@ The status of a step says why. These are the reasons you can meet:
 
 | you see | it means | do this |
 |---|---|---|
-| `To run with the settings you have, write a params.yaml (a section per config file the step reads ...) and pass --params-file params.yaml. ... no pipeline engine was given.` | `kaosctl step run` needs the settings from a file you write | write a `params.yaml` and pass `--params-file params.yaml`: [Try it locally](try-it-locally.md#run-steps-the-way-the-platform-does) |
+| `ERROR: cannot compose the settings from config/: no pipeline engine: run kaosctl login for your platform once (it names its engine), or give --engine-wheel / $KAOS_ENGINE_WHEEL, or write a params.yaml and pass --params-file.` | kaosctl found no engine: you have not signed in to your platform, or it cannot be reached and kaosctl kept none | run `kaosctl login` inside your app folder once; or give `--engine-wheel` or `--params-file` |
+| `ERROR: ... your platform at <host> does not publish its pipeline engine yet: give --engine-wheel / $KAOS_ENGINE_WHEEL, or write a params.yaml and pass --params-file` | the platform answered and names no engine (for example before its next release). The engine kept earlier is not used | ask your platform team for the engine's wheel address and checksum, and give `--engine-wheel 'URL#sha256=...'` or set `KAOS_ENGINE_WHEEL`; or pass `--params-file` |
+| `ERROR: ... the platform at <host> names engine <version>; run kaosctl login for this platform to use it (or pass --params-file)` | kaosctl uses a platform's engine only after you signed in to that platform | run `kaosctl login` inside your app folder |
+| `ERROR: ... the platform's engine needs a newer kaosctl: run kaosctl upgrade (or pass --params-file)` | the engine is newer than your kaosctl can call | run `kaosctl upgrade` |
+| `ERROR: <key> have no default in config/: give them with --set <key>=<value>` | a section the step reads holds `???` | give each value with `--set key=value`, or write it in `config/` |
+| `NOTE: platform <host> not reachable; using its engine <version> kept <date>` and `NOTE: --offline; using the engine <version> the platform at <host> published, kept <date>` | the platform did not answer in 3 seconds, or you gave `--offline`. kaosctl uses the engine that platform published when you last asked | nothing; the run goes on |
+| `NOTE: params.yaml in the app folder is not used: the settings are composed from config/. To run with that file instead, pass --params-file params.yaml.` | a `params.yaml` lies in your app folder | pass `--params-file params.yaml` to use it, or ignore the NOTE |
+| `ERROR: params.yaml already exists: pass --force to overwrite it, or --output to write elsewhere.` | `kaosctl params` does not overwrite a file | give `--force` or `--output FILE` |
+| `WARNING: kaos-lib ... is supported; ... is available. Fix: run kaosctl upgrade` | your kaosctl is behind your platform's recommendation. The step runs | run `kaosctl upgrade` when it suits you |
 | `--python x: no such interpreter (/path/x).` | the Python you named is not at that path. A relative path is read from the folder you run the command in | give a path that exists from there, or an absolute one |
 | `--python x cannot import kaos_lib: install kaos-lib into that ...` | that Python has no kaos-lib | install kaos-lib into it |
 | `not signed in. Run kaosctl login ...` | no sign-in on this machine | run `kaosctl login` inside your app folder |
@@ -89,5 +97,7 @@ The status of a step says why. These are the reasons you can meet:
 | `unknown layout 'x'. Known: raw, yolo.` | a layout name that does not exist | `kaosctl layout list` |
 | `kaos_lib.mlflow needs the MLflow client, which kaos-lib installs` | kaos-lib was installed with `--no-deps`, or the client was removed | install kaos-lib again without `--no-deps`, and remove any line of your own that installs or pins `mlflow` or `mlflow-skinny` |
 | `cannot determine the MLflow tracking URI ...` | a run on your machine does not know your project's MLflow | run it inside your app folder, after `git pull` (the platform keeps the address in `.kubecore/dataset-config.yaml`) |
+
+What is a warning and what stops a run is in [Warning or stop](reference.md#warning-or-stop).
 
 Exit codes of `kaosctl`: `0` ok, `1` a mistake of yours (one `ERROR:` line), `2` an invalid dataset or a lint error.

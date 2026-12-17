@@ -106,7 +106,8 @@ Every option is on the [generated commands page](generated/cli.md).
 | `kaosctl lint` | checks `pipeline.py` ([Lint checks](lint.md)) |
 | `kaosctl dev` | a Python environment for each step |
 | `kaosctl step run <step>` | runs a step on your machine ([page 10](try-it-locally.md), [flags](#kaosctl-step-run)) |
-| `kaosctl render --engine-wheel 'URL#sha256=...'` (or `--context FILE`) | renders `pipeline.py`, as the check on a pull request does. It needs the platform's engine release, which your platform team gives you: without one, the check of your pull request renders it for you |
+| `kaosctl render` | renders `pipeline.py` with the platform's engine, as the check on a pull request does. The engine is chosen as for `step run` ([the order](#which-engine)); it takes `--engine-wheel`, `--context`, `--profile` and `--offline` |
+| `kaosctl params [path]` | composes the settings from `config/` and writes them to a file ([flags](#kaosctl-params)) |
 | `kaosctl build [step]` | builds a step's image with your container engine |
 | `kaosctl run --lock <mlflow run> -- <command>` | runs a command on the data a past run read |
 | `kaosctl upgrade [--dry-run]`, `kaosctl vscode install`, `kaosctl --version` | version and editor tools |
@@ -117,8 +118,12 @@ Exit codes and error messages: [When something goes wrong](when-something-goes-w
 
 | flag | does |
 |---|---|
-| `--params-file FILE` | the settings the step reads: a section for each config file, with the values you want |
-| `--context FILE` | a context file of your project that the platform keeps; you do not make it yourself. Without `--params-file` the settings need it |
+| `--set KEY=VALUE` | changes a value of the settings composed from `config/`, for example `--set prepare.min_bytes=100`. Repeat for more |
+| `--params-file FILE` | use this file as the settings instead of composing them: a section for each config file. It always wins: nothing is composed or checked for `???` |
+| `--engine-wheel 'URL#sha256=HEX'` | the pipeline engine to compose with ([the order](#which-engine)). The checksum is required |
+| `--context FILE` | a context file of your project that the platform keeps. Its engine block names the engine; it may be the file or the ConfigMap that holds it. A file with no engine block is passed over |
+| `--offline` | does not ask your platform for its engine: uses the one it published when you last asked |
+| `--profile hera\|yolo` | the schema profile of the settings; the default is read from your app |
 | `--input NAME=FOLDER` | gives an input a folder as it is. Folders alone work offline. A folder already in `.kaos/local/staged/NAME` (for example an earlier step's output) is used where it is: nothing is copied or deleted, only its record is updated |
 | `--input NAME=dataset-x@v1` | downloads a small sample of that version with your own sign-in; `--sample-mb` sets the most |
 | `--python INTERPRETER` | runs the step with a Python you already have, for a step with heavy dependencies; a relative path is taken from the folder you run the command in |
@@ -127,10 +132,41 @@ A step that needs an earlier step finds that step's last local result. A step th
 You may give a folder that is already in `.kaos/local/staged/<name>` to `--input <name>`: it is used where it is. Nothing is copied or deleted; only its record is updated.
 A folder inside `.kaos/local/staged/<name>`, or one that holds it, is refused: give a folder outside it.
 kaos-lib 0.5.0rc28 and earlier delete that folder: copy it outside `.kaos/local/staged/` first and pass the copy.
+Settings are composed from `config/` on every run, before the step's environment is built. An existing `params.yaml` in the app folder is not used unless you give it with `--params-file`; kaosctl prints a NOTE. If a section the step reads holds a `???` value, the run stops and names `--set`. kaosctl prints a version notice first (a warning, the step still runs).
+
 Nothing is uploaded: outputs stay in
 `.kaos/local/staged/<name>/` and results in `.kaos/local/results/`, and the version shown for them is a fingerprint of the
 content: the same files give the same one. The step runs with a short list of your environment variables, and the
 addresses and tokens the platform gives a running step are not passed, even if your shell has them.
+
+### Which engine
+
+`step run`, `render` and `params` use the first of these that exists:
+
+1. `--engine-wheel 'URL#sha256=HEX'`
+2. `$KAOS_ENGINE_WHEEL` (same form)
+3. the engine block of `--context`
+4. the engine your platform publishes, for a platform you signed in to with `kaosctl login`. The platform is the one named in your app's `.kubecore/dataset-config.yaml`
+5. the engine packaged with kaosctl, when it names one
+
+kaosctl prints `engine <version> from the platform at <host>` when it fetches a new engine, and `settings composed from config/ with engine <version> (<source>)` on every compose.
+
+For a platform that publishes no engine yet, ask your platform team for the wheel address and checksum, and use 1 or 2.
+An engine that needs a newer kaosctl stops the run with `kaosctl upgrade`; `--params-file` still works.
+
+### `kaosctl params`
+
+`kaosctl params [path] [--set KEY=VALUE] [--output FILE] [--force] [--offline] [--engine-wheel ...] [--context FILE] [--profile ...]` composes the settings like `step run` and writes them to `params.yaml` in the app folder, or to `--output FILE` (a relative path is inside the app folder). It does not overwrite a file without `--force`. It prints the path and `use it with: kaosctl step run <step> --params-file <path>`: the file is used only with `--params-file`. Values with no default (`???`) are listed in a NOTE, not an error.
+
+### Warning or stop
+
+| situation | what kaosctl does |
+|---|---|
+| kaosctl is behind what the platform recommends | a warning that says `run kaosctl upgrade`; the step runs |
+| kaosctl is unsupported | a warning in `step run`; commands that change data (`dataset ...`) are refused |
+| the engine needs a newer kaosctl | composing stops and says `run kaosctl upgrade`; `--params-file` still works |
+| the platform's engine changed | nothing to do: kaosctl uses the platform's engine |
+| the platform cannot be reached, or `--offline` | one NOTE with the date of the engine it uses, and the run goes on |
 
 ## When a step ends
 
