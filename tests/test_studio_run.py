@@ -562,3 +562,83 @@ def test_a_sample_that_fails_leaves_the_staged_input_as_it_was(repo, images, mon
     assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", "dataset=dataset-empty@v1"]) != 0
     staged = repo / ".kaos/local/staged"
     assert (staged / "dataset/a.jpg").is_file() and not (staged / ".dataset.sampling").exists()
+
+
+# --- compose first, stop on ??? (kaos#3141) ---
+
+def _composing(monkeypatch, text):
+    monkeypatch.setattr(pipeline_engine, "compose", lambda root, py, profile, overrides, output: text)
+
+
+def _record_environment(monkeypatch):
+    calls = []
+    real = run.ensure_environment
+    monkeypatch.setattr(run, "ensure_environment", lambda *a, **k: calls.append(1) or real(*a, **k))
+    return calls
+
+
+def test_missing_values_nested():
+    params = {"train": {"epochs": "???", "opt": {"lr": 0.1, "w": ["???"]}}, "data": {"x": "???"}}
+    assert run.missing_values(params, ["train"]) == ["train.epochs", "train.opt.w.0"]
+
+
+def test_missing_value_outside_reads_ignored(repo, monkeypatch):
+    _composing(monkeypatch, "summary:\n  label: x\ndata:\n  seed: 1\ntrain:\n  epochs: ???\n")
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+
+
+def test_missing_value_stops_run(repo, monkeypatch, capsys):
+    _composing(monkeypatch, "summary:\n  label: x\ndata:\n  seed: ???\ntrain:\n  epochs: ???\n")
+    calls = _record_environment(monkeypatch)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
+    err = capsys.readouterr().err
+    assert "data.seed have no default in config/: give them with --set data.seed=<value>" in err
+    assert "train.epochs" not in err and calls == []
+
+
+def test_compose_before_environment(repo, monkeypatch, capsys):
+    def boom(*a, **k):
+        raise run.KaosLibError("compose broke")
+    monkeypatch.setattr(pipeline_engine, "compose", boom)
+    calls = _record_environment(monkeypatch)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
+    assert "compose broke" in capsys.readouterr().err and calls == []
+
+
+def test_params_file_not_checked_for_missing(repo, tmp_path):
+    p = tmp_path / "p.yaml"
+    p.write_text("summary:\n  label: ???\ndata:\n  seed: 9\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--params-file", str(p)]) == 0
+
+
+def test_params_file_bypasses_engine(repo, tmp_path, monkeypatch):
+    def fail(*a, **k):
+        raise AssertionError("engine resolved")
+    for name in ("resolve_pin", "ensure", "compose"):
+        monkeypatch.setattr(pipeline_engine, name, fail)
+    p = tmp_path / "p.yaml"
+    p.write_text("summary:\n  label: mine\ndata:\n  seed: 9\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--params-file", str(p)]) == 0
+
+
+def test_existing_params_yaml_note(repo, capsys):
+    (repo / "params.yaml").write_text("summary:\n  label: old\n")
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    captured = capsys.readouterr()
+    assert "NOTE" in captured.err and "--params-file params.yaml" in captured.err
+    assert "Data summary" in (repo / ".kaos/local/params.yaml").read_text()
+
+
+def test_compose_passes_root_and_offline(repo, monkeypatch):
+    seen = {}
+    pin = pipeline_engine.EnginePin("https://h/e.whl", "ab", "the platform at https://h", "1.2")
+    monkeypatch.setattr(pipeline_engine, "resolve_pin", lambda *a, **k: seen.update(k) or pin)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
+    assert seen["root"] == repo and seen["offline"] is True
+
+
+def test_host_line_names_engine_version_and_source(repo, monkeypatch, capsys):
+    pin = pipeline_engine.EnginePin("https://h/e.whl", "ab", "the platform at https://h", "1.2")
+    monkeypatch.setattr(pipeline_engine, "resolve_pin", lambda *a, **k: pin)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "settings composed from config/ with engine 1.2 (the platform at https://h)\n" in capsys.readouterr().err

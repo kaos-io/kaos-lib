@@ -16,7 +16,7 @@ import pathlib
 import re
 import shutil
 import sys
-from typing import Optional
+from typing import Iterable, Optional
 
 import yaml
 
@@ -74,15 +74,39 @@ def compose_params(root: pathlib.Path, args, local: pathlib.Path) -> str:
         except OSError as exc:
             raise KaosLibError(f"cannot read --params-file {args.params_file}: {exc.strerror or exc}") from None
     try:
-        pin = pipeline_engine.resolve_pin(getattr(args, "engine_wheel", None), args.context)
+        pin = pipeline_engine.resolve_pin(getattr(args, "engine_wheel", None), args.context, root=root,
+                                          offline=getattr(args, "offline", False))
     except KaosLibError as exc:
-        raise KaosLibError("To run with the settings you have, write a params.yaml (a section per config file the step "
-                           "reads, e.g. `prepare:` with `min_bytes: 1` below it) and pass --params-file params.yaml. "
-                           "Composing the settings from config/ needs the platform's pipeline-context file for your "
-                           f"app, which you do not make yourself. {exc}") from None
+        raise KaosLibError(f"cannot compose the settings from config/: {exc}") from None
     py = pipeline_engine.ensure(root, pin, pyenv.find_uv())
     profile = pipeline_engine.profile_of(root, getattr(args, "profile", None))
-    return pipeline_engine.compose(root, py, profile, list(args.override), local / "params.yaml")
+    text = pipeline_engine.compose(root, py, profile, list(args.override), local / "params.yaml")
+    print(f"settings composed from config/ with engine {getattr(pin, 'version', '') or '?'} "
+          f"({getattr(pin, 'source', '')})", file=sys.stderr)
+    if (root / "params.yaml").is_file():
+        print("NOTE: params.yaml in the app folder is not used: the settings are composed from config/. To run with "
+              "that file instead, pass --params-file params.yaml.", file=sys.stderr)
+    return text
+
+
+def missing_values(params: dict, sections: Iterable[str]) -> list:
+    """The dotted keys under the given top-level sections whose value is exactly "???" (a list index is written `.N`)."""
+    found: list = []
+
+    def walk(value, path):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                walk(item, f"{path}.{key}")
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                walk(item, f"{path}.{index}")
+        elif value == "???":
+            found.append(path)
+
+    for section in sections:
+        if section in params:
+            walk(params[section], str(section))
+    return found
 
 
 def _dataset_of(params: dict, name: str) -> tuple:
@@ -293,7 +317,6 @@ def run_step(args) -> int:
             f"every hyphen written as an underscore. Create {step.folder}/ with a Dockerfile and app/entry.py."
             + (f" There is a folder steps/{step.name}/: rename it to {step.folder}/." if hyphen.is_dir() else ""))
     item = matrix_item(step, getattr(args, "matrix_index", None))
-    py = ensure_environment(step, args)
     local = local_dir(root)
     label = step.name if item is None else f"{step.name}.{item['index']}"
     work, staged, results = local / "work" / label, local / "staged", local / "results"
@@ -306,6 +329,12 @@ def run_step(args) -> int:
         raise KaosLibError(f"the composed parameters are not YAML ({exc}).") from None
     if not isinstance(params, dict):
         raise KaosLibError("the composed parameters are not a mapping.")
+    if not args.params_file:
+        gaps = missing_values(params, [s for s in step.reads if s not in PLATFORM_SECTIONS])
+        if gaps:
+            raise KaosLibError(f"{', '.join(gaps)} have no default in config/: give them with "
+                               + ", ".join(f"--set {k}=<value>" for k in gaps))
+    py = ensure_environment(step, args)
     fanned = {s.name: matrix_items(s) for s in steps.discover(root) if s.name in step.needs and s.matrix is not None}
     context = step_context(root, step, params, stage_inputs(step, args, params, staged),
                            upstream_results(step, args, results, fanned), item)
