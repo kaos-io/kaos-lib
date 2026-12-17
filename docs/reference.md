@@ -146,12 +146,13 @@ addresses and tokens the platform gives a running step are not passed, even if y
 1. `--engine-wheel 'URL#sha256=HEX'`
 2. `$KAOS_ENGINE_WHEEL` (same form)
 3. the engine block of `--context`
-4. the engine your platform publishes, for a platform you signed in to with `kaosctl login`. The platform is the one named in your app's `.kubecore/dataset-config.yaml`
+4. the engine your platform publishes, for a platform you signed in to with `kaosctl login`. The platform is the one named in your app's `.kubecore/dataset-config.yaml`; a data store address set in your environment wins over that file, and the host kaosctl prints shows which one was used
 5. the engine packaged with kaosctl, when it names one
 
 kaosctl prints `engine <version> from the platform at <host>` when it fetches a new engine, and `settings composed from config/ with engine <version> (<source>)` on every compose.
 
 For a platform that publishes no engine yet, ask your platform team for the wheel address and checksum, and use 1 or 2.
+Unset `$KAOS_ENGINE_WHEEL` once your platform publishes its engine: while it is set it wins over 4.
 An engine that needs a newer kaosctl stops the run with `kaosctl upgrade`; `--params-file` still works.
 
 ### `kaosctl params`

@@ -98,7 +98,7 @@ your app folder is never used on its own: `kaosctl step run` prints a NOTE and c
 checked, so no platform is asked.
 
 A value with no default in `config/` is written `???`. If a step reads a section with one, `kaosctl step run` stops before
-it builds any environment and names the keys: give them with `--set <key>=<value>`. `kaosctl params` lists them in a NOTE
+it builds the step's environment and names the keys: give them with `--set <key>=<value>`. `kaosctl params` lists them in a NOTE
 and still writes the file.
 
 A settings file you write yourself is optional. This one has the values of the first pipeline, and is what `--params-file`
@@ -118,7 +118,8 @@ NOTE. `--offline` skips the network and does the same. This works only for a pla
 A platform that answers but does not publish its engine yet (for example before its next release) stops the run with a
 message that names `--engine-wheel`. Until it does, ask your platform team for the engine's wheel address and checksum
 and give them as `--engine-wheel 'URL#sha256=...'`, or once for the shell as `KAOS_ENGINE_WHEEL`. Or run with
-`--params-file`.
+`--params-file`. Unset `KAOS_ENGINE_WHEEL` once your platform publishes its engine: while it is set it wins, and your
+local engine can differ from the platform's.
 
 ## Check the pipeline
 
