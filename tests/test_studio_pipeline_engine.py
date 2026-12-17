@@ -1,6 +1,7 @@
 """The platform's pipeline engine on a laptop (PRD-HPC-1461 D-79 step 7): which release, a checked download, an
 environment inside the repository, and `kaosctl render` / `kaosctl step run` going through it for an app that holds
 no copy of the engine."""
+import datetime as dt
 import hashlib
 import io
 import pathlib
@@ -8,8 +9,9 @@ import zipfile
 
 import pytest
 import requests
+import yaml
 
-from kaos_lib import cli
+from kaos_lib import addresses, cli, support
 from kaos_lib.errors import KaosLibError
 from kaos_lib.studio import pipeline_engine as pe
 
@@ -115,13 +117,189 @@ def test_a_release_that_names_an_engine_gives_it_when_nothing_else_does(monkeypa
 
 
 def test_no_engine_says_how_to_give_one(tmp_path):
-    with pytest.raises(KaosLibError, match="no pipeline engine was given. This kaos-lib release names no engine of its own.*"
-                                           "--engine-wheel.*pull request renders the pipeline"):
+    with pytest.raises(KaosLibError, match="no pipeline engine: run `kaosctl login` for your platform once"):
         pe.resolve_pin(None, None, {})
     ctx = tmp_path / "c.yaml"
     ctx.write_text("kaosLib:\n  spec: kaos-lib==0.4.0\n")
-    with pytest.raises(KaosLibError, match="has not pinned an engine"):
+    with pytest.raises(KaosLibError, match="--params-file"):
         pe.resolve_pin(None, str(ctx), {})
+
+
+# ------------------------------------------------------------------------------------------------ from the platform
+
+BASE = "https://lakefs.app.example.test"
+HOST = "lakefs.app.example.test"
+OTHER = "https://lakefs.other.example.test"
+ENGINE = {"version": "0.7.0", "wheel": URL, "sha256": SHA, "interface": 1}
+T0 = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.timezone.utc)
+CLOCK = {"now": T0}                                   # the frozen clock; platform_app sets it to T0
+
+
+def blob(engine=ENGINE):
+    value = {"version": "0.6.0", "supported": ">=0.5", "recommended": "==0.6.0"}
+    if engine is not None:
+        value["engine"] = engine
+    return value
+
+
+def reading(state, engine=ENGINE, base=BASE):
+    value = blob(engine) if state == "engine" else (blob(None) if state == "no-engine" else None)
+    return lambda root: support.PlatformRead(state, base, engine if state == "engine" else None, None, value)
+
+
+def never(root):
+    pytest.fail("the platform was read")
+
+
+@pytest.fixture
+def platform_app(tmp_path, monkeypatch):
+    """An app folder whose .kubecore/dataset-config.yaml names BASE, with the clock frozen at T0."""
+    root = tmp_path / "app"
+    (root / ".kubecore").mkdir(parents=True)
+    (root / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {BASE}\n")
+    CLOCK["now"] = T0
+    monkeypatch.setattr(addresses, "now", lambda: CLOCK["now"])
+    return root
+
+
+def sign_in(base=BASE):
+    addresses.save_platform(base, None, login=True)
+
+
+def test_platform_pin_live_signed_in(platform_app, capsys):
+    sign_in()
+    pin = pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    assert (pin.url, pin.sha256, pin.version) == (URL, SHA, "0.7.0")
+    engine, seen = addresses.cached_engine(BASE)
+    assert engine["sha256"] == SHA and dt.datetime.fromisoformat(seen) == T0
+    assert f"engine 0.7.0 from the platform at {HOST}" in capsys.readouterr().err
+    pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    assert "from the platform" not in capsys.readouterr().err, "said once, while the engine stays the same"
+
+
+def test_unknown_platform_not_trusted(platform_app):
+    with pytest.raises(KaosLibError, match=f"the platform at {HOST} names engine 0.7.0; run `kaosctl login`"):
+        pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    assert addresses.cached_engine(BASE) is None
+
+
+def test_unreachable_uses_exact_base_cache(platform_app, capsys):
+    sign_in()
+    pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    CLOCK["now"] = T0 + dt.timedelta(hours=2)
+    capsys.readouterr()
+    pin = pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("unreachable"))
+    assert pin.sha256 == SHA
+    assert f"NOTE: platform {HOST} not reachable; using its engine 0.7.0 kept" in capsys.readouterr().err
+
+
+def test_cache_is_per_platform(platform_app):
+    sign_in(OTHER)
+    addresses.save_platform(OTHER, blob())          # OTHER is also `last`
+    assert addresses.cached_engine(OTHER)
+    CLOCK["now"] = T0 + dt.timedelta(hours=2)
+    with pytest.raises(KaosLibError, match="no pipeline engine"):
+        pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("unreachable"))
+
+
+def test_reachable_no_engine_ignores_cache(platform_app):
+    sign_in()
+    pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    CLOCK["now"] = T0 + dt.timedelta(hours=2)
+    with pytest.raises(KaosLibError, match=f"your platform at {HOST} does not publish its pipeline engine yet"):
+        pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("no-engine"))
+    assert addresses.cached_engine(BASE) is None
+
+
+def test_unreachable_save_keeps_engine(platform_app):
+    sign_in()
+    addresses.save_platform(BASE, blob())
+    addresses.save_platform(BASE, None)
+    assert addresses.cached_engine(BASE)[0]["sha256"] == SHA
+    assert addresses.signed_in(BASE), "an offline read keeps the sign-in too"
+    addresses.save_platform(BASE, blob(None))
+    assert addresses.cached_engine(BASE) is None and addresses.signed_in(BASE)
+    assert addresses.cached_recommended(BASE) == "==0.6.0"
+
+
+def test_fresh_cache_skips_read(platform_app):
+    sign_in()
+    pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    CLOCK["now"] = T0 + dt.timedelta(minutes=5)
+    assert pe.resolve_pin(None, None, {}, root=platform_app, reader=never).sha256 == SHA
+    CLOCK["now"] = T0 + dt.timedelta(minutes=11)
+    calls = []
+    pe.resolve_pin(None, None, {}, root=platform_app,
+                   reader=lambda root: calls.append(root) or reading("engine")(root))
+    assert calls == [platform_app]
+
+
+def test_offline_flag_uses_cache_only(platform_app, capsys):
+    with pytest.raises(KaosLibError, match="no pipeline engine"):
+        pe.resolve_pin(None, None, {}, root=platform_app, offline=True, reader=never)
+    sign_in()
+    pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine"))
+    CLOCK["now"] = T0 + dt.timedelta(days=3)
+    capsys.readouterr()
+    assert pe.resolve_pin(None, None, {}, root=platform_app, offline=True, reader=never).sha256 == SHA
+    assert "0.7.0" in capsys.readouterr().err, "one line names the kept engine and its date"
+
+
+def test_interface_too_new(platform_app):
+    sign_in()
+    with pytest.raises(KaosLibError, match="needs a newer kaosctl: run `kaosctl upgrade`"):
+        pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine", dict(ENGINE, interface=2)))
+    with pytest.raises(KaosLibError, match="kaosctl upgrade"):     # and from the cache it kept
+        pe.resolve_pin(None, None, {}, root=platform_app, offline=True, reader=never)
+    CLOCK["now"] = T0 + dt.timedelta(hours=1)
+    no_interface = {k: v for k, v in ENGINE.items() if k != "interface"}
+    assert pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine", no_interface)).sha256 == SHA
+
+
+def test_flag_env_context_still_win(platform_app, tmp_path):
+    ctx = tmp_path / "pipeline-context.yaml"
+    ctx.write_text(f"engine:\n  version: 0.1.0-dev.abc\n  wheel: {URL}\n  wheelSha256: {SHA}\n")
+    assert pe.resolve_pin(PINNED, None, {}, root=platform_app, reader=never).source == "--engine-wheel"
+    assert pe.resolve_pin(None, None, {pe.WHEEL_ENV: PINNED}, root=platform_app, reader=never).source == \
+        "$KAOS_ENGINE_WHEEL"
+    assert pe.resolve_pin(None, str(ctx), {}, root=platform_app, reader=never).version == "0.1.0-dev.abc"
+
+
+def test_context_configmap_unwrapped(tmp_path):
+    inner = f"engine:\n  version: 0.2.0\n  wheel: {URL}\n  wheelSha256: {SHA}\n"
+    ctx = tmp_path / "cm.yaml"
+    ctx.write_text(yaml.safe_dump({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "pipeline-context"},
+                                   "data": {"context.yaml": inner}}))
+    assert pe.resolve_pin(None, str(ctx), {}).version == "0.2.0"
+
+
+def test_context_without_engine_falls_through(platform_app, tmp_path):
+    sign_in()
+    ctx = tmp_path / "c.yaml"
+    ctx.write_text("kaosLib:\n  spec: kaos-lib==0.4.0\n")
+    pin = pe.resolve_pin(None, str(ctx), {}, root=platform_app, reader=reading("engine"))
+    assert pin.version == "0.7.0" and HOST in pin.source
+
+
+def test_packaged_release_pin_last(platform_app, monkeypatch):
+    named = {"wheel": URL, "sha256": "a" * 64, "version": "1.2.3"}
+    monkeypatch.setattr(support, "packaged", lambda: {"version": "0.5.0", "engine": named})
+    assert pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("unreachable")).version == "1.2.3"
+    sign_in()
+    assert pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("engine")).version == "0.7.0"
+
+
+def test_no_platform_no_cache_message(platform_app):
+    with pytest.raises(KaosLibError) as err:
+        pe.resolve_pin(None, None, {}, root=platform_app, reader=reading("unreachable", base=None))
+    assert "kaosctl login" in str(err.value) and "--params-file" in str(err.value)
+
+
+def test_offline_flag_on_render_and_step_run():
+    parser = cli.build_parser()
+    assert parser.parse_args(["render", ".", "--offline"]).offline is True
+    assert parser.parse_args(["step", "run", "s", ".", "--offline"]).offline is True
+    assert parser.parse_args(["render", "."]).offline is False
 
 
 # ------------------------------------------------------------------------------------------------ the download

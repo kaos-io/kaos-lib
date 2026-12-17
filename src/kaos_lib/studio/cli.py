@@ -14,7 +14,9 @@ KAOS_LIB_HELP = ("the kaos-lib to install, as a pip requirement or the path of a
 CONTEXT_HELP = ("the platform's pipeline-context file: its kaosLib.spec is the kaos-lib the platform's build passes, "
                 "its engine block the pipeline engine the platform renders with")
 ENGINE_WHEEL_HELP = ("the pipeline engine release to use, as its wheel URL with the checksum (default: "
-                     "$KAOS_ENGINE_WHEEL, else the engine block of --context)")
+                     "$KAOS_ENGINE_WHEEL, else the engine block of --context, else the engine your platform publishes)")
+OFFLINE_HELP = ("do not ask the platform for its pipeline engine: use the one it published when this machine last "
+                "asked (kept per platform)")
 PROFILE_HELP = "the engine's config-schema profile (default: yolo for an app with a quantization config, else hera)"
 
 
@@ -64,10 +66,11 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     sp.add_argument("--context", metavar="FILE", help=CONTEXT_HELP)
     sp.add_argument("--engine-wheel", metavar="URL#sha256=HEX", help=ENGINE_WHEEL_HELP)
     sp.add_argument("--profile", choices=pipeline_engine.PROFILES, help=PROFILE_HELP)
+    sp.add_argument("--offline", action="store_true", help=OFFLINE_HELP)
     sp.set_defaults(func=run.run_step)
 
     sp = sub.add_parser("render", help="render pipeline.py with the platform's pipeline engine, as its CI does",
-                        description="Fetch the pipeline engine release the platform pinned for your app (checked by "
+                        description="Fetch the pipeline engine release your platform publishes (checked by "
                                     "its SHA-256), install it into .kaos/engine inside the repository, and render "
                                     "pipeline.py with it. The result is out/raw-workflow-template.yaml. A render "
                                     "that passes here passes in CI.")
@@ -75,6 +78,7 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     sp.add_argument("--context", metavar="FILE", help=CONTEXT_HELP)
     sp.add_argument("--engine-wheel", metavar="URL#sha256=HEX", help=ENGINE_WHEEL_HELP)
     sp.add_argument("--profile", choices=pipeline_engine.PROFILES, help=PROFILE_HELP)
+    sp.add_argument("--offline", action="store_true", help=OFFLINE_HELP)
     sp.set_defaults(func=pipeline_engine.run_render)
 
     sp = sub.add_parser("build", help="build a step's image on this machine with the container engine you already have",

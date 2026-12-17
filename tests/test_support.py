@@ -405,3 +405,80 @@ def test_an_app_of_the_old_line_is_told_to_create_it_again_from_the_template():
     with pytest.raises(UnsupportedVersion) as err:
         support.at_step_start("0.4.0", env_with(support.packaged()))
     assert str(err.value).endswith(OLD_APP) and "migrat" not in str(err.value)
+
+
+# ------------------------------------------------------------------ the platform's engine (kaos#3141)
+class _Resp:
+    def __init__(self, status=200, body=None, text=None):
+        self.status_code, self._body, self._text = status, body, text
+
+    def json(self):
+        if self._text is not None:
+            return json.loads(self._text)
+        return self._body
+
+
+@pytest.fixture
+def ui(monkeypatch):
+    """Answers GET <base>/kaos/v1/ui with what the test puts in ``ui.answer``; records the URLs asked."""
+    import requests
+    state = types.SimpleNamespace(answer=_Resp(200, {}), asked=[])
+
+    def get(self, url, **kwargs):
+        state.asked.append((url, kwargs))
+        if isinstance(state.answer, Exception):
+            raise state.answer
+        return state.answer
+    monkeypatch.setattr(requests.Session, "get", get)
+    return state
+
+
+def app_root(tmp_path, base="https://lakefs.app.example.test"):
+    root = tmp_path / "app"
+    (root / ".kubecore").mkdir(parents=True)
+    (root / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    return root
+
+
+ENGINE_BLOCK = {"version": "0.7.0", "wheel": "https://p.example.test/e-0.7.0-py3-none-any.whl",
+                "sha256": "a" * 64, "interface": 1}
+
+
+def test_endpoint_from_app_root(tmp_path, monkeypatch, ui):
+    root = app_root(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    ui.answer = _Resp(200, {support.UI_KEY: dict(POLICY, engine=ENGINE_BLOCK, addresses={"index_url": "https://i/"})})
+    read = support.platform_engine_read(root)
+    assert ui.asked[0][0] == "https://lakefs.app.example.test/kaos/v1/ui" and ui.asked[0][1]["timeout"] == 3.0
+    assert (read.state, read.base, read.engine) == ("engine", "https://lakefs.app.example.test", ENGINE_BLOCK)
+    assert read.addresses == {"index_url": "https://i/"} and read.value["version"] == "0.4.0"
+    monkeypatch.setenv("LAKEFS_ENDPOINT", "https://override.example.test/")
+    assert support.platform_engine_read(root).base == "https://override.example.test", "LAKEFS_ENDPOINT still wins"
+
+
+def test_platform_engine_read_tells_the_three_states_apart(tmp_path, ui):
+    import requests
+    root = app_root(tmp_path)
+    ui.answer = _Resp(200, {support.UI_KEY: json.dumps(POLICY)})
+    read = support.platform_engine_read(root)
+    assert (read.state, read.engine, read.value) == ("no-engine", None, POLICY)
+    ui.answer = _Resp(200, {})
+    assert support.platform_engine_read(root).state == "no-engine"
+    for answer in (_Resp(503, {}), _Resp(200, text="<html>"), requests.ConnectTimeout("slow")):
+        ui.answer = answer
+        read = support.platform_engine_read(root)
+        assert (read.state, read.base, read.value) == ("unreachable", "https://lakefs.app.example.test", None)
+    assert support.platform_engine_read(tmp_path / "nowhere").state == "unreachable"
+
+
+def test_support_import_stays_light():
+    import subprocess
+    out = subprocess.run([sys.executable, "-I", "-c", "import kaos_lib, sys; print('requests' in sys.modules)"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "False", "importing kaos_lib (every step) must not import requests"
+
+
+def test_platform_support_moved_with_an_alias():
+    assert cli._platform_support is support.platform_support

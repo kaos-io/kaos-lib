@@ -21,6 +21,7 @@ Only the standard library and PyYAML: the standalone linter imports this without
 """
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import pathlib
@@ -115,30 +116,103 @@ def _read_cache() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def save_platform(base_url: str, support_value) -> None:
-    """Keep the platform's ``kaos_lib_support`` (its ``recommended`` and ``addresses``) for ``base_url`` and make it
-    the last one used. A platform that publishes none removes its entry. Never fails the command that calls it."""
+def now() -> _dt.datetime:
+    """The current UTC time (tests freeze it)."""
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def _platforms(data: dict) -> dict:
+    platforms = data.get("platforms")
+    return platforms if isinstance(platforms, dict) else {}
+
+
+def _write(data: dict) -> None:
+    path = cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2))
+
+
+def save_platform(base_url: str, support_value, login: bool = False, make_last: bool = True) -> None:
+    """Keep the platform's ``kaos_lib_support`` for ``base_url``: its ``recommended``, ``addresses`` and ``engine``,
+    with ``seen`` (when it was read, UTC). A reachable answer replaces them and one with no engine removes only the
+    engine. None (the platform could not be read) changes nothing that was kept for it. ``login`` marks the base as
+    one this machine signed in to (only ``kaosctl login`` passes it). Never fails the command that calls it."""
     try:
         if isinstance(support_value, str):
             support_value = json.loads(support_value)
         base = base_url.rstrip("/")
         data = _read_cache()
-        platforms: dict = data.get("platforms") if isinstance(data.get("platforms"), dict) else {}  # type: ignore[assignment]
-        entry: dict = {}
+        platforms = _platforms(data)
+        entry = platforms.get(base) if isinstance(platforms.get(base), dict) else {}
+        entry = dict(entry)
         if isinstance(support_value, dict):
+            for key in ("addresses", "recommended", "engine"):
+                entry.pop(key, None)
             if isinstance(support_value.get("addresses"), dict):
                 entry["addresses"] = {k: v for k, v in support_value["addresses"].items() if k in KEYS}
             if isinstance(support_value.get("recommended"), str) and support_value["recommended"].strip():
                 entry["recommended"] = support_value["recommended"].strip()
+            if isinstance(support_value.get("engine"), dict):
+                entry["engine"] = support_value["engine"]
+            entry["seen"] = now().isoformat()
+        if login:
+            entry["login"] = True
         if entry:
             platforms[base] = entry
-        else:
-            platforms.pop(base, None)
-        path = cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"last": base, "platforms": platforms}, indent=2))
+        last = base if make_last or not isinstance(data.get("last"), str) else data["last"]
+        _write({"last": last, "platforms": platforms})
     except Exception:  # noqa: BLE001 - a cache is a convenience
         pass
+
+
+def _exact_entry(base_url: str) -> dict:
+    entry = _platforms(_read_cache()).get((base_url or "").rstrip("/"))
+    return entry if isinstance(entry, dict) else {}
+
+
+def cached_engine(base_url: str) -> Optional[tuple]:
+    """``(engine, seen)`` the platform at exactly ``base_url`` last published, or None. Never another platform's."""
+    entry = _exact_entry(base_url)
+    engine, seen = entry.get("engine"), entry.get("seen")
+    return (engine, seen) if isinstance(engine, dict) and isinstance(seen, str) else None
+
+
+def mark_engine_cleared(base_url: str) -> None:
+    """The platform at ``base_url`` answered and names no engine: forget the one kept for it (nothing else)."""
+    try:
+        data = _read_cache()
+        platforms = _platforms(data)
+        base = base_url.rstrip("/")
+        entry = platforms.get(base)
+        if isinstance(entry, dict) and ("engine" in entry or "engine_used" in entry):
+            entry.pop("engine", None)
+            entry.pop("engine_used", None)
+            _write({**data, "platforms": platforms})
+    except Exception:  # noqa: BLE001 - a cache is a convenience
+        pass
+
+
+def engine_used(base_url: str, sha256: str) -> bool:
+    """Note that the engine with ``sha256`` from the platform at ``base_url`` is the one in use. True when it is not
+    the one used last time (the caller then says which engine it takes)."""
+    try:
+        data = _read_cache()
+        platforms = _platforms(data)
+        entry = platforms.get(base_url.rstrip("/"))
+        if not isinstance(entry, dict):
+            return True
+        if entry.get("engine_used") == sha256:
+            return False
+        entry["engine_used"] = sha256
+        _write({**data, "platforms": platforms})
+    except Exception:  # noqa: BLE001 - a cache is a convenience
+        pass
+    return True
+
+
+def signed_in(base_url: str) -> bool:
+    """True when ``kaosctl login`` kept ``base_url``: the platforms whose engine kaosctl installs by itself."""
+    return _exact_entry(base_url).get("login") is True
 
 
 def platform_entry(base_url: Optional[str] = None) -> dict:

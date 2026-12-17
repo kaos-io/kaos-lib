@@ -296,8 +296,7 @@ def test_should_ask_for_the_engine_or_a_params_file_when_none_is_given(repo, cap
     monkeypatch.delenv("KAOS_ENGINE_WHEEL", raising=False)
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
     err = capsys.readouterr().err
-    assert "no pipeline engine was given" in err and "--context" in err and "pass --params-file" in err
-    assert err.index("--params-file") < err.index("--context") and "pipeline-context" in err
+    assert "no pipeline engine: run `kaosctl login`" in err and "pass --params-file" in err
 
 
 def test_should_take_a_small_sample_of_a_dataset_as_an_input(repo, monkeypatch, capsys):
