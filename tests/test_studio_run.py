@@ -654,7 +654,8 @@ def _compose_returns(monkeypatch, text, seen=None):
 
 def test_params_writes_file(repo, monkeypatch, capsys):
     _compose_returns(monkeypatch, "train:\n  epochs: 3\n")
-    assert cli.main(["params", str(repo)]) == 0
+    monkeypatch.chdir(repo)
+    assert cli.main(["params", "."]) == 0
     assert (repo / "params.yaml").read_text() == "train:\n  epochs: 3\n"
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "wrote params.yaml (1 sections)"
@@ -701,3 +702,26 @@ def test_params_absolute_output(repo, monkeypatch, tmp_path):
 def test_params_parser_has_set_and_output():
     args = cli.build_parser().parse_args(["params", "--set", "a=1", "--output", "x.yaml"])
     assert args.override == ["a=1"] and args.output == "x.yaml" and args.params_file is None
+
+
+def test_params_paths_reachable_from_cwd(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "a:\n  b: 1\n")
+    monkeypatch.chdir(repo.parent)
+    assert cli.main(["params", repo.name]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == f"wrote {repo.name}/params.yaml (1 sections)"
+    assert out[1].endswith(f"--params-file {repo.name}/params.yaml")
+
+
+def test_params_real_compose_no_existing_note(repo, monkeypatch, capsys):
+    (repo / "params.yaml").write_text("old: 1\n")
+    assert cli.main(["params", str(repo), "--force"]) == 0
+    assert "NOTE: params.yaml" not in capsys.readouterr().err
+
+
+def test_params_output_is_folder(repo, monkeypatch, capsys):
+    _compose_returns(monkeypatch, "a: 1\n")
+    (repo / "d").mkdir()
+    assert cli.main(["params", str(repo), "--output", "d"]) == 1
+    err = capsys.readouterr().err
+    assert "is a folder: give a file name" in err and "--force" not in err

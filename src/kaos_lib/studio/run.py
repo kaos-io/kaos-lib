@@ -96,6 +96,8 @@ def write_params(args) -> int:
     target = pathlib.Path(args.output)
     if not target.is_absolute():
         target = root / target
+    if target.is_dir():
+        raise KaosLibError(f"--output {args.output} is a folder: give a file name.")
     if target.exists() and not args.force:
         raise KaosLibError(f"{args.output} already exists: pass --force to overwrite it, or --output to write elsewhere.")
     text = compose_params(root, args, local_dir(root), note_existing=False)
@@ -111,7 +113,11 @@ def write_params(args) -> int:
     except OSError as exc:
         raise KaosLibError(f"cannot write {args.output}: {exc.strerror or exc}") from None
     gaps = missing_values(params, [s for s in params if s not in PLATFORM_SECTIONS])
-    shown = args.output
+    shown = str(target)
+    if not pathlib.Path(args.output).is_absolute():
+        rel = os.path.relpath(target)
+        if not rel.startswith(os.pardir):
+            shown = rel
     print(f"wrote {shown} ({len(params)} sections)")
     print(f"use it with: kaosctl step run <step> --params-file {shown}")
     if gaps:
