@@ -345,15 +345,24 @@ def print_result(step: steps.StepInfo, work: pathlib.Path, results: pathlib.Path
 
 def version_notice(root: pathlib.Path, args) -> None:
     """One WARNING line when this kaos-lib is behind, deprecated or unsupported under the platform's metadata. Never
-    refuses and never fails the run. ``--offline`` reads nothing: it uses only what the cache kept."""
+    refuses and never fails the run. The support fields the platform published are kept with the address cache: while
+    they are less than ten minutes old (and with ``--offline``, at any age) they are used and nothing is read. Otherwise
+    the platform is read once (shared with the engine choice) and the fields are kept again."""
     from .. import addresses, cli, support
     try:
-        if getattr(args, "offline", False):
-            kept = addresses.cached_recommended(pipeline_engine._base_of(root))
-            found = re.search(r"\d+(?:\.\d+)*\S*", kept or "")
-            live = {"version": found.group(0), "supported": ">=0"} if found else None
-        else:
-            live = support.platform_engine_read_once(root).value
+        base = pipeline_engine._base_of(root)
+        kept = addresses.cached_support(base) if base else None
+        offline = getattr(args, "offline", False)
+        live = None
+        if kept:
+            when = pipeline_engine._seen_at(kept[1])
+            if offline or (when and addresses.now() - when < pipeline_engine.FRESH):
+                live = kept[0]
+        if live is None and not offline:
+            read = support.platform_engine_read_once(root)
+            live = read.value
+            if isinstance(live, dict) and read.base:
+                addresses.save_platform(read.base, live, make_last=False)
         if live is not None:
             cli.support_notice(live)
     except Exception:  # noqa: BLE001 - a notice is advice; it never stops a run

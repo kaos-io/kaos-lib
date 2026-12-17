@@ -146,12 +146,16 @@ def save_platform(base_url: str, support_value, login: bool = False, make_last: 
         entry = platforms.get(base) if isinstance(platforms.get(base), dict) else {}
         entry = dict(entry)
         if isinstance(support_value, dict):
-            for key in ("addresses", "recommended", "engine"):
+            for key in ("addresses", "recommended", "engine", "support"):
                 entry.pop(key, None)
             if isinstance(support_value.get("addresses"), dict):
                 entry["addresses"] = {k: v for k, v in support_value["addresses"].items() if k in KEYS}
             if isinstance(support_value.get("recommended"), str) and support_value["recommended"].strip():
                 entry["recommended"] = support_value["recommended"].strip()
+            kept_support = {k: support_value[k] for k in ("version", "supported", "deprecated", "migration", "breaking",
+                                                         "recommended") if k in support_value}
+            if kept_support:
+                entry["support"] = kept_support
             if isinstance(support_value.get("engine"), dict):
                 entry["engine"] = support_value["engine"]
             entry["seen"] = now().isoformat()
@@ -175,6 +179,13 @@ def cached_engine(base_url: str) -> Optional[tuple]:
     entry = _exact_entry(base_url)
     engine, seen = entry.get("engine"), entry.get("seen")
     return (engine, seen) if isinstance(engine, dict) and isinstance(seen, str) else None
+
+
+def cached_support(base_url: str) -> Optional[tuple]:
+    """``(support fields, seen)`` the platform at exactly ``base_url`` last published for ``support.check``, or None."""
+    entry = _exact_entry(base_url)
+    value, seen = entry.get("support"), entry.get("seen")
+    return (value, seen) if isinstance(value, dict) and isinstance(seen, str) else None
 
 
 def mark_engine_cleared(base_url: str) -> None:

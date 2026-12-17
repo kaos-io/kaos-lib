@@ -727,6 +727,14 @@ def test_params_output_is_folder(repo, monkeypatch, capsys):
     assert "is a folder: give a file name" in err and "--force" not in err
 
 
+@pytest.fixture(autouse=True)
+def _fresh_reads():
+    from kaos_lib import support
+    support._READS.clear()
+    yield
+    support._READS.clear()
+
+
 def _platform_says(monkeypatch, value, reads=None):
     from kaos_lib import support
     reads = [] if reads is None else reads
@@ -759,6 +767,8 @@ def test_step_run_notice_is_silent_when_current_or_unreachable(repo, monkeypatch
     _platform_says(monkeypatch, {"version": "0.5.0", "supported": ">=0.3"})
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
     assert "WARNING" not in capsys.readouterr().err
+    from kaos_lib import support
+    support._READS.clear()
     _platform_says(monkeypatch, None)
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
     assert "WARNING" not in capsys.readouterr().err
@@ -784,3 +794,40 @@ def test_step_run_offline_prints_no_notice_from_the_network(repo, monkeypatch, c
     reads = _platform_says(monkeypatch, BEHIND_BLOB)
     assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
     assert reads == [] and "WARNING" not in capsys.readouterr().err
+
+
+def test_a_fresh_cache_gives_the_notice_with_no_read(repo, monkeypatch, capsys):
+    import datetime as dt
+    from kaos_lib import addresses, support
+    base = "https://p.example.test"
+    (repo / ".kubecore").mkdir(exist_ok=True)
+    (repo / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    t0 = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(addresses, "now", lambda: t0)
+    addresses.save_platform(base, BEHIND_BLOB)
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(minutes=5))
+
+    def never(root, timeout=3.0):
+        pytest.fail("the platform was read")
+    monkeypatch.setattr(support, "platform_engine_read", never)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "kaosctl upgrade" in capsys.readouterr().err
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(days=3))    # stale, but --offline uses it
+    assert cli.main(["step", "run", "data-summary", str(repo), "--offline"]) == 0
+    assert "kaosctl upgrade" in capsys.readouterr().err
+
+
+def test_a_stale_cache_reads_again_and_keeps_the_new_fields(repo, monkeypatch, capsys):
+    import datetime as dt
+    from kaos_lib import addresses
+    base = "https://p.example.test"
+    (repo / ".kubecore").mkdir(exist_ok=True)
+    (repo / ".kubecore/dataset-config.yaml").write_text(f"lakefsUrl: {base}\n")
+    t0 = dt.datetime(2026, 12, 17, 10, 0, tzinfo=dt.timezone.utc)
+    monkeypatch.setattr(addresses, "now", lambda: t0)
+    addresses.save_platform(base, {"version": "0.5.0", "supported": ">=0.3"})
+    monkeypatch.setattr(addresses, "now", lambda: t0 + dt.timedelta(minutes=11))
+    reads = _platform_says(monkeypatch, BEHIND_BLOB)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert len(reads) == 1 and "kaosctl upgrade" in capsys.readouterr().err
+    assert addresses.cached_support(base)[0]["version"] == "9.0.0"
