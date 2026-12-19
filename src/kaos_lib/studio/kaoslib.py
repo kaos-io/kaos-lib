@@ -28,8 +28,8 @@ class KaosLibSpec:
     kind: str = ""              # where it came from, kept in the environment's stamp: one of KINDS
 
 
-# The kinds of `KaosLibSpec.kind`. `step run` lets only an environment whose kaos-lib the platform recommended follow
-# the platform: a kaos-lib you chose (--kaos-lib, --context) is left as it is until you name another.
+# The kinds of `KaosLibSpec.kind`. `step run` lets an environment follow the platform's recommendation unless its
+# kaos-lib is one you chose (--kaos-lib, --context): that one is left as it is until you name another.
 KINDS = ("--kaos-lib", "--context", "recommended", "dockerfile", "own-version")
 CHOSEN = ("--kaos-lib", "--context")
 

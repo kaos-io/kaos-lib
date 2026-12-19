@@ -107,8 +107,9 @@ def environment_change(step: steps.StepInfo, args) -> Optional[str]:
     """What changed since the step's environment was set up, in words, or None when it is to be used as it is. Reads
     files only (the step's, the environment's stamp, the kept recommendation): no program is started.
 
-    Only two things set an existing environment up again: its kaos-lib came from the platform's recommendation (or an
-    older kaosctl kept no source) and the recommendation changed; or this run names a kaos-lib itself (`--kaos-lib`,
+    Only two things set an existing environment up again: its kaos-lib was not chosen by you (the platform's
+    recommendation, the Dockerfile's default, kaosctl's own version, or an older kaosctl kept no source) and the
+    platform now recommends another; or this run names a kaos-lib itself (`--kaos-lib`,
     or `--context` with a `kaosLib.spec`) that the environment does not hold. A kaos-lib you chose with `kaosctl dev`
     is left alone by a plain `step run`. A kaos-lib that cannot be chosen keeps the environment as it is, unless this
     run named `--kaos-lib` or `--context`: then the error is the one `kaosctl dev` gives."""
@@ -126,7 +127,7 @@ def environment_change(step: steps.StepInfo, args) -> Optional[str]:
     stamp = pyenv.read_stamp(venv)
     same_kaos_lib = "kaos_lib" in stamp and stamp["kaos_lib"] == spec.requirement
     if spec.kind not in kaoslib.CHOSEN:
-        if (stamp.get("kaos_lib_source") or "recommended") != "recommended" or same_kaos_lib:
+        if stamp.get("kaos_lib_source") in kaoslib.CHOSEN or same_kaos_lib:
             return None
     if same_kaos_lib:
         return "its requirements changed"
