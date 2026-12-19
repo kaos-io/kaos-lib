@@ -180,6 +180,13 @@ def _strip(url: Optional[str]) -> str:
     return (url or "").split("#", 1)[0]
 
 
+def wheel_version(url: Optional[str]) -> Optional[str]:
+    """The version in the file name of a kaos-lib wheel address (``.../kaos_lib-0.5.0rc35-py3-none-any.whl#sha256=...``
+    -> ``0.5.0rc35``), else None."""
+    found = _WHEEL_VERSION.search(_strip(url))
+    return found.group(1) if found else None
+
+
 def is_current(req: Requirement, info: dict, version: str) -> bool:
     """Is the installed kaos-lib already what ``req`` asks for?"""
     if req.url:

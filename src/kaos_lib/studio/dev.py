@@ -58,7 +58,8 @@ def setup_step(step: steps.StepInfo, spec_flag: Optional[str], context: Optional
     for n in deps.notes:
         echo(f"  note: {n}")
     result = pyenv.ensure_env(pyenv.step_env(step.path), text, python, uv,
-                              kaos_lib=spec.requirement if spec is not None else None)
+                              kaos_lib=spec.requirement if spec is not None else None,
+                              kaos_lib_source=spec.kind if spec is not None else None)
     if result.status == "failed":
         echo(result.log[-2000:])
         return DevOutcome(step.name, "failed", result.note)

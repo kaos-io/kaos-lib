@@ -94,8 +94,9 @@ def _read_stamp(venv: pathlib.Path) -> dict:
 
 
 def read_stamp(venv: pathlib.Path) -> dict:
-    """What the environment was last set up from: {fingerprint, python, kaos_lib?}. `kaos_lib` (the kaos-lib
-    requirement, None for a step without kaos-lib) is missing from an environment an older kaosctl made."""
+    """What the environment was last set up from: {fingerprint, python, kaos_lib?, kaos_lib_source?}. `kaos_lib` (the
+    kaos-lib requirement, None for a step without kaos-lib) and `kaos_lib_source` (one of `kaoslib.KINDS`) are missing
+    from an environment an older kaosctl made."""
     return _read_stamp(venv)
 
 
@@ -113,9 +114,10 @@ def _is_venv(path: pathlib.Path) -> bool:
 
 
 def ensure_env(venv: pathlib.Path, requirements_text: str, python: str, uv: Optional[str],
-               kaos_lib: Optional[str] = None) -> EnvResult:
+               kaos_lib: Optional[str] = None, kaos_lib_source: Optional[str] = None) -> EnvResult:
     """Create or update the environment `venv` so that it holds exactly `requirements_text`; idempotent. `kaos_lib`,
-    the kaos-lib requirement in it, is kept in the stamp so a later change can name the old one."""
+    the kaos-lib requirement in it, and `kaos_lib_source`, where it came from, are kept in the stamp so a later
+    change can name the old one, and `step run` knows whether it may follow the platform."""
     version = interpreter_version(python)
     key = fingerprint(requirements_text, _minor(version))
     existing = venv_python(venv).is_file() and _is_venv(venv)
@@ -138,7 +140,8 @@ def ensure_env(venv: pathlib.Path, requirements_text: str, python: str, uv: Opti
     installed = _install(venv, req_file, uv)
     if not installed.ok:
         return EnvResult("failed", version, "installing the dependencies failed (output below)", installed.text)
-    (venv / STAMP).write_text(json.dumps({"fingerprint": key, "python": version, "kaos_lib": kaos_lib}))
+    (venv / STAMP).write_text(json.dumps({"fingerprint": key, "python": version, "kaos_lib": kaos_lib,
+                                             "kaos_lib_source": kaos_lib_source}))
     _ignore_everything(venv)
     return EnvResult("updated" if existing else "created", version)
 

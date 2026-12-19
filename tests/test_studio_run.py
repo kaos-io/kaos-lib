@@ -975,13 +975,23 @@ def test_step_run_leaves_out_the_old_kaos_lib_of_an_environment_an_older_kaosctl
 
 
 def test_step_run_says_when_only_the_steps_own_requirements_changed(repo, installs, capsys):
+    _built_with(repo, "==1.0.0rc35", flag="==1.0.0rc20")
+    docker = repo / "steps/data_summary/Dockerfile"
+    docker.write_text(docker.read_text().replace("PyYAML", "PyYAML requests"))
+    capsys.readouterr()
+    assert cli.main(["step", "run", "data-summary", str(repo), "--kaos-lib", "==1.0.0rc20"]) == 0
+    assert ("data-summary: the environment is set up again: its requirements changed"
+            in capsys.readouterr().out.splitlines())
+
+
+def test_a_plain_step_run_leaves_an_environment_whose_kaos_lib_did_not_change_as_it_is(repo, installs, capsys):
     _built_with(repo, "==1.0.0rc35")
     docker = repo / "steps/data_summary/Dockerfile"
     docker.write_text(docker.read_text().replace("PyYAML", "PyYAML requests"))
     capsys.readouterr()
+    before = len(installs)
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
-    assert ("data-summary: the environment is set up again: its requirements changed"
-            in capsys.readouterr().out.splitlines())
+    assert "set up again" not in capsys.readouterr().out and len(installs) == before
 
 
 def test_step_run_with_an_unchanged_recommendation_installs_nothing_and_says_nothing_new(repo, installs, capsys,
@@ -1103,3 +1113,107 @@ def test_the_rebuild_line_names_a_recommended_wheel_by_its_version(repo, install
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
     assert (f"data-summary: the environment is set up again: kaos-lib 0.5.0rc34 → 0.5.0rc35 ({RECOMMENDS})"
             in capsys.readouterr().out.splitlines())
+
+
+def _stamp(repo):
+    return json.loads((pyenv.step_env(repo / "steps/data_summary") / pyenv.STAMP).read_text())
+
+
+def test_the_stamp_keeps_where_the_kaos_lib_came_from(repo, installs):
+    _built_with(repo, "==1.0.0rc35")
+    assert (_stamp(repo)["kaos_lib"], _stamp(repo)["kaos_lib_source"]) == ("kaos-lib[zitadel]==1.0.0rc35", "recommended")
+    _built_with(repo, "==1.0.0rc35", flag="==1.0.0rc20")
+    assert _stamp(repo)["kaos_lib_source"] == "--kaos-lib"
+
+
+def test_a_plain_step_run_leaves_a_kaos_lib_from_a_local_checkout_alone(repo, installs, capsys, tmp_path):
+    checkout = tmp_path / "my-kaos-lib"
+    checkout.mkdir()
+    _built_with(repo, "==1.0.0rc34", flag=str(checkout))
+    _recommend("==1.0.0rc35")
+    capsys.readouterr()
+    before = len(installs)
+    for _ in range(2):
+        assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+        captured = capsys.readouterr()
+        assert "set up again" not in captured.out + captured.err
+    assert len(installs) == before and _stamp(repo)["kaos_lib"].endswith(checkout.as_uri())
+
+
+def test_a_step_run_that_names_another_kaos_lib_sets_it_up_and_names_a_path_in_plain_words(repo, installs, capsys,
+                                                                                         tmp_path):
+    checkout = tmp_path / "my-kaos-lib"
+    checkout.mkdir()
+    _built_with(repo, "==1.0.0rc35", flag=str(checkout))
+    capsys.readouterr()
+    assert cli.main(["step", "run", "data-summary", str(repo), "--kaos-lib", "==1.0.0rc35"]) == 0
+    assert ("data-summary: the environment is set up again: kaos-lib from a path on this machine → 1.0.0rc35 "
+            "(--kaos-lib)" in capsys.readouterr().out.splitlines())
+
+
+def test_context_then_plain_runs_set_the_environment_up_once_not_back_and_forth(repo, installs, capsys, tmp_path):
+    _built_with(repo, "==1.0.0rc35")
+    ctx = tmp_path / "ctx.yaml"
+    ctx.write_text("kaosLib:\n  spec: ==1.0.0rc36\n")
+    capsys.readouterr()
+    before = len(installs)
+    lines = []
+    for extra in (["--context", str(ctx)], [], ["--context", str(ctx)], []):
+        assert cli.main(["step", "run", "data-summary", str(repo), *extra]) == 0
+        lines += [l for l in capsys.readouterr().out.splitlines() if "set up again" in l]
+    assert len(installs) == before + 1
+    assert lines == [f"data-summary: the environment is set up again: kaos-lib 1.0.0rc35 → 1.0.0rc36 "
+                     f"(the context file {ctx})"]
+
+
+def test_a_kept_recommendation_kaosctl_refuses_keeps_the_environment_and_says_nothing_new(repo, installs, capsys):
+    _built_with(repo, "==1.0.0rc35")
+    _recommend("@ http://insecure.example.test/kaos_lib-1.0.0-py3-none-any.whl")      # not https: refused
+    capsys.readouterr()
+    before = len(installs)
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    captured = capsys.readouterr()
+    assert len(installs) == before and "set up again" not in captured.out
+    assert "insecure" not in captured.out + captured.err
+
+
+def test_a_bad_context_file_named_on_this_run_gives_the_error_kaosctl_dev_gives(repo, installs, capsys, tmp_path):
+    from kaos_lib.studio import dev
+    from kaos_lib.errors import KaosLibError
+    _built_with(repo, "==1.0.0rc35")
+    missing = tmp_path / "nope.yaml"
+    with pytest.raises(KaosLibError) as dev_error:
+        dev.setup_step(steps.find(repo, "data-summary"), None, str(missing), None)
+    capsys.readouterr()
+    assert cli.main(["step", "run", "data-summary", str(repo), "--context", str(missing)]) == 1
+    assert str(dev_error.value) in capsys.readouterr().err
+
+
+def test_the_next_run_tries_again_after_a_failed_rebuild(repo, installs, capsys, monkeypatch):
+    _built_with(repo, "==1.0.0rc34")
+    _recommend("==1.0.0rc35")
+    real = pyenv._install
+    monkeypatch.setattr(pyenv, "_install", lambda venv, req, uv: proc.Result(1, "", "offline index"))
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 1
+    monkeypatch.setattr(pyenv, "_install", real)
+    capsys.readouterr()
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert "kaos-lib 1.0.0rc34 → 1.0.0rc35" in capsys.readouterr().out
+    assert _stamp(repo)["kaos_lib"] == "kaos-lib[zitadel]==1.0.0rc35"
+
+
+def test_the_python_note_follows_a_kaos_lib_named_on_the_same_command(repo, capsys, tmp_path):
+    _recommend(f"=={_have()}")                                       # the platform's matches: no NOTE for it
+    assert cli.main(["step", "run", "data-summary", str(repo), "--python", sys.executable,
+                     "--kaos-lib", "==0.0.1rc1"]) == 0
+    note = (f'NOTE: {sys.executable} has kaos-lib {_have()}; --kaos-lib asks for 0.0.1rc1. To use it: '
+            f'{sys.executable} -m pip install "kaos-lib[zitadel]==0.0.1rc1"')
+    assert note in capsys.readouterr().err.splitlines()
+    ctx = tmp_path / "ctx.yaml"
+    ctx.write_text("kaosLib:\n  spec: ==0.0.2rc1\n")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--python", sys.executable, "--context", str(ctx)]) == 0
+    assert f"; the context file {ctx} names 0.0.2rc1. To use it: " in capsys.readouterr().err
+    _recommend("==0.0.1rc1")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--python", sys.executable,
+                     "--kaos-lib", f"=={_have()}"]) == 0                # what you named wins over the platform's
+    assert "has kaos-lib" not in capsys.readouterr().err

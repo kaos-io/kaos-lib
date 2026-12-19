@@ -50,8 +50,8 @@ def local_dir(root: pathlib.Path) -> pathlib.Path:
 
 def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
     """The step's Python: `--python` as given (nothing is built), else the step's environment in the cache folder,
-    set up first (as `kaosctl dev` would) when it is not there, and set up again when the kaos-lib the platform
-    recommends (or the step's own requirements) changed since. `--offline`, or no platform kept: used as it is."""
+    set up first (as `kaosctl dev` would) when it is not there, and set up again when it no longer holds the kaos-lib
+    it should (see `environment_change`). `--offline`, or no platform kept: used as it is."""
     if args.python:
         py = pathlib.Path(os.path.abspath(args.python))      # the step starts in its own folder: a relative path would not resolve
         if not py.is_file():
@@ -60,7 +60,7 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
             raise KaosLibError(f"--python {args.python} cannot import kaos_lib: install kaos-lib into that "
                                "environment. Nothing was changed there.")
         if not getattr(args, "offline", False):
-            python_note(args.python, py, args.context)
+            python_note(args.python, py, args.kaos_lib, args.context)
         return py
     py = pyenv.venv_python(pyenv.step_env(step.path))
     if not py.is_file():
@@ -81,8 +81,7 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
 def _version_of(req: Requirement) -> Optional[str]:
     """The one version a requirement names: `==X`, or the version in a registry wheel's file name; else None."""
     if req.url:
-        found = channel._WHEEL_VERSION.search(channel._strip(req.url))
-        return found.group(1) if found else None
+        return channel.wheel_version(req.url)
     specs = list(req.specifier)
     return specs[0].version if len(specs) == 1 and specs[0].operator in ("==", "===") else None
 
@@ -91,9 +90,12 @@ def _shown(requirement: Optional[str]) -> str:
     """The version a requirement names (`kaos-lib[zitadel]==1.0.0rc35` -> `1.0.0rc35`, a wheel by its file name),
     else its whole text."""
     try:
-        return _version_of(Requirement(requirement or "")) or requirement or ""
+        req = Requirement(requirement or "")
     except InvalidRequirement:
         return requirement or ""
+    if (req.url or "").startswith("file:"):
+        return "from a path on this machine"
+    return _version_of(req) or requirement or ""
 
 
 def _source(text: str) -> str:
@@ -102,18 +104,34 @@ def _source(text: str) -> str:
 
 
 def environment_change(step: steps.StepInfo, args) -> Optional[str]:
-    """What changed since the step's environment was set up, in words, or None when nothing did. Reads files only
-    (the step's, the environment's stamp, the kept recommendation): no program is started."""
-    _, spec, text = dev.step_requirements(step, args.kaos_lib, args.context)
+    """What changed since the step's environment was set up, in words, or None when it is to be used as it is. Reads
+    files only (the step's, the environment's stamp, the kept recommendation): no program is started.
+
+    Only two things set an existing environment up again: its kaos-lib came from the platform's recommendation (or an
+    older kaosctl kept no source) and the recommendation changed; or this run names a kaos-lib itself (`--kaos-lib`,
+    or `--context` with a `kaosLib.spec`) that the environment does not hold. A kaos-lib you chose with `kaosctl dev`
+    is left alone by a plain `step run`. A kaos-lib that cannot be chosen keeps the environment as it is, unless this
+    run named `--kaos-lib` or `--context`: then the error is the one `kaosctl dev` gives."""
+    try:
+        _, spec, text = dev.step_requirements(step, args.kaos_lib, args.context)
+    except KaosLibError:
+        if args.kaos_lib or args.context:
+            raise
+        return None
+    if spec is None:                          # a step without kaos-lib does not follow the platform
+        return None
     venv = pyenv.step_env(step.path)
     if pyenv.holds(venv, text):
         return None
     stamp = pyenv.read_stamp(venv)
-    new = spec.requirement if spec is not None else None
-    if new is None or ("kaos_lib" in stamp and stamp["kaos_lib"] == new):
+    same_kaos_lib = "kaos_lib" in stamp and stamp["kaos_lib"] == spec.requirement
+    if spec.kind not in kaoslib.CHOSEN:
+        if (stamp.get("kaos_lib_source") or "recommended") != "recommended" or same_kaos_lib:
+            return None
+    if same_kaos_lib:
         return "its requirements changed"
     old = stamp.get("kaos_lib")
-    return f"kaos-lib {_shown(old) + ' ' if old else ''}→ {_shown(new)} ({_source(spec.source)})"
+    return f"kaos-lib {_shown(old) + ' ' if old else ''}→ {_shown(spec.requirement)} ({_source(spec.source)})"
 
 
 def _without_secret(url: str) -> str:
@@ -132,10 +150,14 @@ def install_command(interpreter: str, spec: "kaoslib.KaosLibSpec") -> str:
     return f'{interpreter} -m pip install {indexes}"{spec.requirement}"'
 
 
-def python_note(shown: str, py: pathlib.Path, context: Optional[str] = None) -> None:
-    """One NOTE when the kaos-lib of `--python` is not the one the platform recommends (kept at sign-in; nothing is
-    read from the network). Silent when nothing is recommended or either version cannot be read. Never stops a run."""
-    spec = kaoslib.recommended_spec(context)
+def python_note(shown: str, py: pathlib.Path, flag: Optional[str] = None, context: Optional[str] = None) -> None:
+    """One NOTE when the kaos-lib of `--python` is not the one `--kaos-lib`, the context file or the platform's kept
+    recommendation names (in the order `kaosctl dev` uses; nothing is read from the network). Silent when none names
+    one, when it cannot be chosen, or when either version cannot be read. Never stops a run."""
+    try:
+        spec = kaoslib.chosen_or_recommended(flag, context)
+    except KaosLibError:
+        return
     if spec is None:
         return
     req = Requirement(spec.requirement)
@@ -150,7 +172,9 @@ def python_note(shown: str, py: pathlib.Path, context: Optional[str] = None) -> 
             return
     except InvalidVersion:
         return
-    print(f"NOTE: {shown} has kaos-lib {have}; your platform recommends {want or req.specifier}. To use it: "
+    names = {"--kaos-lib": "--kaos-lib asks for", "--context": f"the context file {context} names"}.get(
+        spec.kind, "your platform recommends")
+    print(f"NOTE: {shown} has kaos-lib {have}; {names} {want or req.specifier}. To use it: "
           f"{install_command(shown, spec)}", file=sys.stderr)
 
 
