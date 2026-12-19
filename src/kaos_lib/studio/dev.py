@@ -40,16 +40,25 @@ def requirements_text(deps: StepDeps, spec: Optional[kaoslib.KaosLibSpec]) -> st
     return "\n".join(lines) + "\n"
 
 
-def setup_step(step: steps.StepInfo, spec_flag: Optional[str], context: Optional[str], uv: Optional[str],
-               echo=print, editor_hint: bool = False) -> DevOutcome:
-    """Set up one step's environment and interpreter hint. Never runs the step's code."""
+def step_requirements(step: steps.StepInfo, spec_flag: Optional[str], context: Optional[str]) -> tuple:
+    """(deps, kaos-lib spec or None, requirements text) of a step's environment. Reads files only: no program is
+    started and nothing is read from the network."""
     deps = read_step_deps(step.path)
     uses = deps.declares_kaos_lib_arg or deps.imports_kaos_lib
     spec = kaoslib.resolve(spec_flag, context, deps.kaos_lib_default) if uses else None   # a step without kaos-lib needs none
+    return deps, spec, requirements_text(deps, spec)
+
+
+def setup_step(step: steps.StepInfo, spec_flag: Optional[str], context: Optional[str], uv: Optional[str],
+               echo=print, editor_hint: bool = False) -> DevOutcome:
+    """Set up one step's environment and interpreter hint. Never runs the step's code."""
+    deps, spec, text = step_requirements(step, spec_flag, context)
+    uses = spec is not None
     python, note = pyenv.find_python(deps.python, uv)
     for n in deps.notes:
         echo(f"  note: {n}")
-    result = pyenv.ensure_env(pyenv.step_env(step.path), requirements_text(deps, spec), python, uv)
+    result = pyenv.ensure_env(pyenv.step_env(step.path), text, python, uv,
+                              kaos_lib=spec.requirement if spec is not None else None)
     if result.status == "failed":
         echo(result.log[-2000:])
         return DevOutcome(step.name, "failed", result.note)

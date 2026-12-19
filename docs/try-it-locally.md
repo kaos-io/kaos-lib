@@ -27,7 +27,9 @@ pytest lists a dot for each test that passes, and one test of `step_tests` is `t
 ## Run steps the way the platform does
 
 `kaosctl step run <step>` starts the step with `python -m app.entry`, in the step's own Python environment. It makes the
-environment when there is none; `kaosctl dev` makes one for every step.
+environment when there is none; `kaosctl dev` makes one for every step. When the kaos-lib your platform recommends
+changes (for example after a release), the next `kaosctl step run` sets the step's environment up again and prints one
+line that names the old and the new version. With `--offline` it uses the environment as it is.
 
 You write no settings file. On every run kaosctl composes the settings from `config/` with the pipeline engine of your
 platform, the same one the platform uses, and prints which engine it used:
