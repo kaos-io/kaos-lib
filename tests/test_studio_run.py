@@ -564,6 +564,74 @@ def test_a_sample_that_fails_leaves_the_staged_input_as_it_was(repo, images, mon
     assert (staged / "dataset/a.jpg").is_file() and not (staged / ".dataset.sampling").exists()
 
 
+# ------------------------------------------- a kept output that a later step adds files to, or changes
+GROW_ENTRY = '''import pathlib
+from kaos_lib import step
+step.start()
+data = step.input("clean")
+print("GROW READS", ",".join(sorted(str(p.relative_to(data)) for p in data.rglob("*") if p.is_file())))
+action = pathlib.Path("action.txt").read_text().strip() if pathlib.Path("action.txt").is_file() else "cache"
+if action == "cache":                       # what Ultralytics does: a cache file next to the labels
+    (data / "labels").mkdir(exist_ok=True)
+    (data / "labels" / "train.cache").write_bytes(b"cache")
+elif action == "delete":
+    (data / "a.jpg").unlink()
+elif action == "resize":
+    (data / "b.jpg").write_bytes(b"a longer image")
+(step.output("m") / "w.txt").write_text("w")
+step.result()
+'''
+
+
+def _grow_repo(repo, action="cache"):
+    """A step that needs dataset-loading, reads its kept output 'clean' and, like yolo's model-training, writes into it."""
+    (repo / "pipeline.py").write_text(
+        "from kubecore.authoring import dataset, model, pipeline, step\n\n"
+        "with pipeline('p') as p:\n"
+        "    load = step('dataset-loading', kind='transform', inputs=['dataset'], produces=[dataset('clean')])\n"
+        "    step('grow', kind='train', needs=[load], produces=[model('m')])\n")
+    folder = repo / "steps/grow"
+    (folder / "app").mkdir(parents=True, exist_ok=True)
+    (folder / "app/__init__.py").write_text("")
+    (folder / "Dockerfile").write_text("FROM python:3.12\n")
+    (folder / "app/entry.py").write_text(GROW_ENTRY)
+    (folder / "action.txt").write_text(action)
+    fake_venv(folder)
+    return repo
+
+
+def test_a_kept_output_a_later_step_adds_files_to_is_read_again_without_a_download(repo, images, capsys):
+    _grow_repo(repo)
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    capsys.readouterr()
+    assert cli.main(["step", "run", "grow", str(repo)]) == 0
+    assert "GROW READS a.jpg,b.jpg,c.jpg" in capsys.readouterr().out
+    assert (repo / ".kaos/local/staged/clean/labels/train.cache").is_file()
+    assert cli.main(["step", "run", "grow", str(repo)]) == 0                 # the second run: the kept folder again
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert "GROW READS a.jpg,b.jpg,c.jpg,labels/train.cache" in text
+    assert "downloading" not in text and "does not exist any more" not in text
+
+
+@pytest.mark.parametrize("action,what", [("delete", "a.jpg is missing"), ("resize", "b.jpg changed")])
+def test_a_kept_output_a_later_step_changed_stops_the_next_run_naming_the_step_to_run_again(repo, images, capsys,
+                                                                                             action, what):
+    _grow_repo(repo, action)
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    assert cli.main(["step", "run", "grow", str(repo)]) == 0
+    capsys.readouterr()
+    assert cli.main(["step", "run", "grow", str(repo)]) != 0
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    assert (f"the kept output 'clean' of dataset-loading was changed since dataset-loading wrote it ({what}); "
+            "run `kaosctl step run dataset-loading` again.") in text
+    assert "downloading" not in text and "does not exist any more" not in text
+    assert cli.main(["step", "run", "dataset-loading", str(repo), "--input", f"dataset={images}"]) == 0
+    (repo / "steps/grow/action.txt").write_text("cache")
+    assert cli.main(["step", "run", "grow", str(repo)]) == 0                 # run again, as the message says: it works
+
+
 # --- compose first, stop on ??? (kaos#3141) ---
 
 def _composing(monkeypatch, text):

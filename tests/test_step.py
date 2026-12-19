@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -350,6 +351,105 @@ def test_a_whole_staged_copy_is_used_and_anything_else_is_downloaded_with_a_line
         in capsys.readouterr().out
     local.staged_marker(staged).write_text(json.dumps(dict(marker, full=True)))
     assert step.input("raw") == staged and capsys.readouterr().out == ""
+
+
+class _NoLake:
+    """A client that fails the test when anything asks lakeFS."""
+    def __getattr__(self, name):
+        raise AssertionError(f"lakeFS was asked ({name}) for a folder kept on this machine")
+
+
+def _kept_here(tmp_path, monkeypatch, name, repo, commit):
+    """A folder a local run kept, with the record kaos-lib writes for it (stamp with its list of files)."""
+    root = tmp_path / "staged"
+    folder = root / name
+    (folder / "labels").mkdir(parents=True)
+    (folder / "data.yaml").write_bytes(b"names: [x]\n")
+    (folder / "labels" / "a.txt").write_bytes(b"0 1 1 1 1\n")
+    monkeypatch.setenv("KAOS_STAGED_ROOT", str(root))
+    local.staged_marker(folder).write_text(json.dumps(
+        {"repo": repo, "commit": commit, "full": True, "layout": "raw", **local.stamp(folder)}))
+    return folder
+
+
+def test_a_kept_output_of_an_earlier_step_is_read_with_added_files_and_lakefs_is_not_asked(monkeypatch, lake,
+                                                                                           tmp_path, capsys):
+    context = lake.context("context-one-upstream")
+    write = context["upstream"]["prepare"]["writes"][0]
+    folder = _kept_here(tmp_path, monkeypatch, "embeddings", write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    (folder / "labels" / "train.cache").write_bytes(b"c")
+    assert step.input("embeddings") == folder
+    assert "downloading" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change,what", [
+    (lambda f: (f / "labels" / "a.txt").unlink(), "labels/a.txt is missing"),
+    (lambda f: (f / "data.yaml").write_bytes(b"names: [x, y]\n"), "data.yaml changed"),
+])
+def test_a_kept_output_of_an_earlier_step_that_changed_stops_the_step_naming_that_step(monkeypatch, lake, tmp_path,
+                                                                                       capsys, change, what):
+    context = lake.context("context-one-upstream")
+    write = context["upstream"]["prepare"]["writes"][0]
+    folder = _kept_here(tmp_path, monkeypatch, "embeddings", write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    change(folder)
+    with pytest.raises(StepError) as err:
+        step.input("embeddings")
+    assert str(err.value) == (f"the kept output 'embeddings' of prepare was changed since prepare wrote it ({what}); "
+                              "run `kaosctl step run prepare` again.")
+    assert "downloading" not in capsys.readouterr().out
+
+
+def test_a_kept_output_of_an_earlier_step_that_was_deleted_stops_the_step_naming_that_step(monkeypatch, lake,
+                                                                                            tmp_path, capsys):
+    context = lake.context("context-one-upstream")
+    write = context["upstream"]["prepare"]["writes"][0]
+    folder = _kept_here(tmp_path, monkeypatch, "embeddings", write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    shutil.rmtree(folder)                                              # its record beside it is left
+    with pytest.raises(StepError) as err:
+        step.input("embeddings")
+    assert str(err.value) == ("the kept output 'embeddings' of prepare was changed since prepare wrote it (the folder "
+                              "is gone); run `kaosctl step run prepare` again.")
+    assert "downloading" not in capsys.readouterr().out
+
+
+def test_a_changed_kept_item_of_a_matrix_step_names_that_item(monkeypatch, tmp_path):
+    context = fixture("context-matrix-upstream")
+    write = context["upstream"]["train"]["items"][3]["result"]["writes"][0]      # item 0 wrote the same commit
+    folder = _kept_here(tmp_path, monkeypatch, "model.3", write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    (folder / "data.yaml").unlink()
+    with pytest.raises(StepError) as err:
+        step.input("model", item=3)
+    assert str(err.value).endswith("run `kaosctl step run train --matrix-index 3` again.")
+
+
+def test_a_changed_kept_input_with_no_known_step_names_the_input_and_its_repository(monkeypatch, lake, tmp_path):
+    context = lake.context("context-no-upstream")
+    read = context["ledger"]["reads"][0]
+    folder = _kept_here(tmp_path, monkeypatch, "raw", read["repo"], read["commit"])
+    begin(monkeypatch, context, _NoLake())
+    (folder / "data.yaml").unlink()
+    with pytest.raises(StepError) as err:
+        step.input("raw")
+    assert str(err.value) == ("input 'raw' (dataset-raw-images) was changed since it was kept here (data.yaml is "
+                              "missing); run the step that writes it again.")
+
+
+def test_a_kept_model_of_an_earlier_step_that_changed_stops_the_step_naming_that_step(monkeypatch, lake, tmp_path):
+    context = lake.context("context-skipped-upstream")
+    write = context["upstream"]["train"]["writes"][0]
+    folder = _kept_here(tmp_path, monkeypatch, write["name"], write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    (folder / "labels" / "extra.cache").write_bytes(b"c")
+    assert step.input(write["name"]) == folder                         # an added file: still the kept folder
+    (folder / "labels" / "a.txt").unlink()
+    with pytest.raises(StepError) as err:
+        step.input(write["name"])
+    assert str(err.value) == (f"the kept output '{write['name']}' of train was changed since train wrote it "
+                              "(labels/a.txt is missing); run `kaosctl step run train` again.")
 
 
 def test_the_input_folder_of_a_staged_yolo_dataset_holds_the_data_as_on_a_pod(monkeypatch, lake, tmp_path):
