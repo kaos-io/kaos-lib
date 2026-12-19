@@ -50,8 +50,88 @@ def test_a_recreated_folder_is_not_read_as_a_copy(lake, client, tmp_path):
 def test_a_marker_next_to_a_folder_that_changed_is_not_a_marker(lake, client, tmp_path):
     dest = tmp_path / "mine"
     _materialize(client, "dataset-m1", dest)
-    (dest / "extra.txt").write_text("added later")
+    (dest / "a.txt").write_text("rewritten, longer")
     assert not local._marker_belongs(dest)
+
+
+def test_a_downloaded_copy_with_an_added_file_is_still_the_copy(lake, client, tmp_path):
+    dest = tmp_path / "mine"
+    _materialize(client, "dataset-m1", dest)
+    commit = datasets.resolve(datasets.DatasetRef("dataset-m1", "latest"), client, None)
+    (dest / "extra.cache").write_text("added later")
+    assert local._marker_belongs(dest) and local.marker_matches(dest, "dataset-m1", commit)
+    assert "extra.cache" not in json.loads(local.marker_file(dest).read_text())["manifest"]
+    assert local.marker_file(dest).name not in json.loads(local.marker_file(dest).read_text())["manifest"]
+
+
+def test_the_stamp_lists_every_file_by_its_path_with_its_size(tmp_path):
+    folder = tmp_path / "f"
+    (folder / "labels" / "val").mkdir(parents=True)
+    (folder / "data.yaml").write_bytes(b"abc")
+    (folder / "labels" / "val" / "a.txt").write_bytes(b"12345")
+    s = local.stamp(folder)
+    assert s["manifest"] == {"data.yaml": 3, "labels/val/a.txt": 5}
+    assert (s["files"], s["bytes"]) == (2, 8) and {"inode", "device"} <= set(s)
+
+
+def _kept(tmp_path, monkeypatch, record_extra=None, manifest=True):
+    root = tmp_path / "staged"
+    folder = root / "prepared"
+    (folder / "labels" / "val").mkdir(parents=True)
+    (folder / "data.yaml").write_bytes(b"abc")
+    (folder / "labels" / "val" / "a.txt").write_bytes(b"12345")
+    monkeypatch.setenv(local.STAGED_ENV, str(root))
+    record = {"repo": "dataset-x", "commit": "c1", "full": True, "layout": "raw", **local.stamp(folder)}
+    if not manifest:
+        record.pop("manifest")                            # written by kaos-lib 0.5.0rc34 or earlier
+    local.staged_marker(folder).write_text(json.dumps({**record, **(record_extra or {})}))
+    return folder
+
+
+def test_a_kept_folder_with_added_files_is_still_found(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch)
+    (folder / "labels" / "train.cache").write_bytes(b"c")
+    (folder / "labels" / "val.cache").write_bytes(b"cc")
+    assert local.staged_dir("c1", repo="dataset-x") == folder
+    assert local.staged_changed("c1", repo="dataset-x") is None
+
+
+@pytest.mark.parametrize("change,what", [
+    (lambda f: (f / "labels" / "val" / "a.txt").unlink(), "labels/val/a.txt is missing"),
+    (lambda f: (f / "data.yaml").write_bytes(b"abcd"), "data.yaml changed size"),
+])
+def test_a_kept_folder_that_lost_or_changed_a_file_is_not_found_and_says_what_changed(tmp_path, monkeypatch,
+                                                                                       change, what):
+    folder = _kept(tmp_path, monkeypatch)
+    change(folder)
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, what)
+    assert local.staged_changed("c2", repo="dataset-x") is None              # another commit: none of its business
+    assert local.staged_changed("c1", repo="dataset-y") is None
+    assert local.staged_changed("c1", repo="dataset-x", owner="a") is None
+
+
+def test_an_old_record_without_a_list_of_files_is_judged_exactly_as_before(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch, manifest=False)
+    assert local.staged_dir("c1", repo="dataset-x") == folder
+    (folder / "labels" / "train.cache").write_bytes(b"c")
+    assert local.staged_dir("c1", repo="dataset-x") is None
+
+
+def test_a_kept_folder_deleted_and_made_again_with_the_same_files_is_not_found(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch)
+    holder = tmp_path / "holder"                          # keeps the old inode taken, so the new folder gets another
+    folder.rename(holder)
+    shutil.copytree(holder, folder)
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, "the folder was deleted and made again")
+
+
+def test_a_platform_record_is_never_said_to_have_changed(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch)
+    local.staged_marker(folder).write_text(json.dumps({"repo": "dataset-x", "commit": "c1", "full": True}))
+    (folder / "data.yaml").unlink()
+    assert local.staged_changed("c1", repo="dataset-x") is None
 
 
 def test_staged_marker_of_kaos_lib_is_bound_to_its_folder_but_the_platform_s_is_not(tmp_path, monkeypatch):

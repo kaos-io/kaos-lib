@@ -496,10 +496,29 @@ def _dataset(run: _Running, datasets, name: str, read: lock.Read) -> pathlib.Pat
         lock.record(read.repo, read.ref, read.commit, read.owner, read.name)
     else:
         if os.environ.get(local.STAGED_ENV) and not staged:
+            _kept_and_changed(run.step, name, read.repo, read.commit, read.owner)
             print(f"input '{name}': no whole staged copy of {read.repo} at {read.commit}; downloading it.", flush=True)
         ref = datasets.DatasetRef(read.repo, read.ref, owner=read.owner)
         entry = datasets.materialize(ref, client=run.client, commit=read.commit)
     return entry if entry.is_dir() else entry.parent
+
+
+def _kept_and_changed(step: Step, name: str, repo: str, commit: str, owner: Optional[str] = None) -> None:
+    """Stop when a local run kept ``repo`` at ``commit`` on this machine and the folder was changed since (a file of it
+    is missing or has another size). Its commit is a hash made here, so downloading it cannot work: the message
+    names the step that wrote it, to run again."""
+    changed = local.staged_changed(commit, repo=repo, owner=owner)
+    if not changed:
+        return
+    what = changed[1]
+    found = [(s, i) for s, i, w in _entries(step) if (w.repo, w.commit) == (repo, commit)]
+    if not found:
+        _fail(f"input '{name}' ({repo}) was changed since it was kept here ({what}); run the step that writes it "
+              "again.")
+    producer, item = found[0]
+    command = f"kaosctl step run {producer}" + ("" if item is None else f" --matrix-index {item}")
+    _fail(f"the kept output '{name}' of {producer} was changed since {producer} wrote it ({what}); run `{command}` "
+          "again.")
 
 
 def _view_of(data: pathlib.Path, entry: pathlib.Path) -> None:
@@ -533,6 +552,7 @@ def _artifact(run: _Running, name: str, write: lock.Write, item: Optional[int] =
     staged = local.staged_dir(write.commit, repo=write.repo)
     if staged:
         return staged
+    _kept_and_changed(step, name, write.repo, write.commit)
     prefix = _item_prefix(write.path or run_prefix(step.experiment, step.run, name), item)
     target = local.cache_dir(write.repo, write.commit, prefix)
     if not local.marker_matches(target, write.repo, write.commit, prefix):

@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import tempfile
 from typing import Optional
 
@@ -39,24 +40,51 @@ def staged_marker(folder: pathlib.Path) -> pathlib.Path:
 
 
 def stamp(folder: pathlib.Path) -> dict:
-    """What identifies the folder that is there now: its inode and device, and how many files and bytes it holds.
-    Deleting and re-creating a folder changes at least one of them, so a marker that carries them belongs to one
-    folder only."""
+    """What identifies the folder that is there now: its inode and device, how many files and bytes it holds, and
+    ``manifest``, every file by its path below the folder (``/`` between parts) with its size. Deleting and
+    re-creating a folder changes its inode, so a marker that carries the stamp belongs to one folder only."""
     st = os.stat(folder)
-    files = size = 0
+    manifest = {}
     for parent, _, names in os.walk(folder):
         for name in names:
-            files += 1
-            size += os.lstat(os.path.join(parent, name)).st_size
-    return {"inode": st.st_ino, "device": st.st_dev, "files": files, "bytes": size}
+            path = os.path.join(parent, name)
+            manifest[os.path.relpath(path, folder).replace(os.sep, "/")] = os.lstat(path).st_size
+    return {"inode": st.st_ino, "device": st.st_dev, "files": len(manifest), "bytes": sum(manifest.values()),
+            "manifest": manifest}
+
+
+def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
+    """What changed in ``folder`` since ``record`` was stamped, in a few words, or None when it is the same folder.
+
+    A record with ``manifest``: the same inode and device, and every file it lists is there with the same size. Files
+    added since (a cache a later step wrote) do not count. A record without one (kaos-lib 0.5.0rc34 and earlier):
+    inode, device, file count and bytes all equal, as they were judged then."""
+    try:
+        st = os.stat(folder)
+        if (record.get("inode"), record.get("device")) != (st.st_ino, st.st_dev):
+            return "the folder was deleted and made again"
+        manifest = record.get("manifest")
+        if not isinstance(manifest, dict):
+            now = stamp(folder)
+            same = all(record.get(key) == now[key] for key in ("inode", "device", "files", "bytes"))
+            return None if same else "its files changed"
+        for path, size in manifest.items():
+            try:
+                found = os.lstat(folder / path)
+            except OSError:
+                return f"{path} is missing"
+            if not stat.S_ISREG(found.st_mode) and not stat.S_ISLNK(found.st_mode):
+                return f"{path} is missing"
+            if found.st_size != size:
+                return f"{path} changed size"
+        return None
+    except (OSError, TypeError, ValueError):
+        return "the folder is not there"
 
 
 def _stamped(record: dict, folder: pathlib.Path) -> bool:
-    """Whether ``record`` carries the stamp of ``folder`` as it is now."""
-    try:
-        return all(record.get(key) == value for key, value in stamp(folder).items())
-    except OSError:
-        return False
+    """Whether ``record`` carries the stamp of ``folder`` as it is now (see ``_change``)."""
+    return _change(record, folder) is None
 
 
 def cache_root() -> pathlib.Path:
@@ -137,6 +165,28 @@ def staged_dir(commit: str, required: Optional[str] = None, *, repo: str,
             continue
         if info.get("full") is True and (not required or (staged / required).is_file()):
             return staged
+    return None
+
+
+def staged_changed(commit: str, *, repo: str, owner: Optional[str] = None) -> Optional[tuple]:
+    """``(folder, what changed)`` for a folder under ``$KAOS_STAGED_ROOT`` that a local run kept for ``repo`` at
+    ``commit`` (its record carries a stamp) and that was changed since: a file it held is missing or has another
+    size, or the folder was made again. None otherwise. Its commit is a hash of the folder made on this machine, so
+    downloading it cannot work: the caller names the step to run again instead."""
+    raw = os.environ.get(STAGED_ENV)
+    if not raw or not pathlib.Path(raw).is_dir():
+        return None
+    for staged in sorted(p for p in pathlib.Path(raw).iterdir() if p.is_dir()):
+        info = staged_info(staged)
+        if "inode" not in info or info.get("full") is not True:
+            continue
+        if (info.get("commit"), info.get("owner") or None) != (commit, owner or None):
+            continue
+        if repo != info.get("repo") and repo not in (info.get("also_repos") or []):
+            continue
+        what = _change(info, staged)
+        if what:
+            return staged, what
     return None
 
 
