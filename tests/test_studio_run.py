@@ -919,12 +919,13 @@ def test_a_stale_cache_reads_again_and_keeps_the_new_fields(repo, monkeypatch, c
 # --- step run keeps the step's environment in step with the platform's kaos-lib (PRD 2649) ------------------------
 
 PLATFORM = "https://p.example.test"
-RECOMMENDS = "the version your platform recommends (kept when you signed in)"
+RECOMMENDS = "the version your platform recommends"
 
 
-def _recommend(spec):
+def _recommend(spec, index_url=None):
     from kaos_lib import addresses
-    addresses.save_platform(PLATFORM, {"recommended": spec})
+    addresses.save_platform(PLATFORM, {"recommended": spec,
+                                       **({"addresses": {"index_url": index_url}} if index_url else {})})
 
 
 @pytest.fixture
@@ -1064,3 +1065,41 @@ def test_step_run_with_a_python_without_kaos_lib_gives_todays_error_and_no_note(
     assert cli.main(["step", "run", "data-summary", str(repo), "--python", str(bare)]) == 1
     captured = capsys.readouterr()
     assert "cannot import kaos_lib" in captured.err and "has kaos-lib" not in captured.out + captured.err
+
+
+INDEX = "https://europe-west1-python.pkg.dev/kaos-dev-511509/kaos-lib-rc/simple/"
+DEV_WHEEL = ("https://europe-west1-python.pkg.dev/kaos-dev-511509/kaos-lib-rc/kaos-lib/kaos_lib-0.5.0rc35-py3-none-any.whl"
+             "#sha256=" + "6" * 64)
+
+
+def test_the_python_note_names_the_package_index_the_environment_would_use(repo, capsys):
+    _recommend("==0.0.1rc1", index_url=INDEX)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--python", sys.executable]) == 0
+    note = (f'NOTE: {sys.executable} has kaos-lib {_have()}; your platform recommends 0.0.1rc1. To use it: '
+            f'{sys.executable} -m pip install --extra-index-url {INDEX} "kaos-lib[zitadel]==0.0.1rc1"')
+    assert note in capsys.readouterr().err.splitlines()
+
+
+def test_the_python_note_installs_a_recommended_wheel_by_its_address_with_no_index(repo, capsys):
+    _recommend(f"@ {DEV_WHEEL}", index_url=INDEX)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--python", sys.executable]) == 0
+    note = (f'NOTE: {sys.executable} has kaos-lib {_have()}; your platform recommends 0.5.0rc35. To use it: '
+            f'{sys.executable} -m pip install "kaos-lib[zitadel] @ {DEV_WHEEL}"')
+    assert note in capsys.readouterr().err.splitlines()
+
+
+def test_the_python_note_never_prints_a_credential_of_the_index(repo, capsys):
+    _recommend("==0.0.1rc1", index_url="https://user:t0ken-SECRET@pkg.example.test/simple/")
+    assert cli.main(["step", "run", "data-summary", str(repo), "--python", sys.executable]) == 0
+    err = capsys.readouterr().err
+    assert "t0ken-SECRET" not in err and "user@" not in err
+    assert "--extra-index-url https://pkg.example.test/simple/ " in err
+
+
+def test_the_rebuild_line_names_a_recommended_wheel_by_its_version(repo, installs, capsys):
+    _built_with(repo, "==0.5.0rc34")
+    capsys.readouterr()
+    _recommend(f"@ {DEV_WHEEL}")
+    assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
+    assert (f"data-summary: the environment is set up again: kaos-lib 0.5.0rc34 → 0.5.0rc35 ({RECOMMENDS})"
+            in capsys.readouterr().out.splitlines())

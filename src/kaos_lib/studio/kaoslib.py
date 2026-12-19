@@ -52,6 +52,22 @@ def _local(text: Optional[str]) -> Optional[KaosLibSpec]:
     return KaosLibSpec(f"{channel.DIST}[zitadel] @ {path.resolve().as_uri()}", [], "--kaos-lib (a path on this machine)")
 
 
+RECOMMENDED = "the version your platform recommends (kept when you signed in)"
+
+
+def recommended_spec(context: Optional[str] = None) -> Optional[KaosLibSpec]:
+    """The kept recommendation as a step's environment installs it (the requirement and its package index), or None
+    when none is kept or it is not a valid kaos-lib spec. Reads files only."""
+    text = addresses.cached_recommended()
+    if not text:
+        return None
+    try:
+        req = channel.requirement(text, zitadel=True)
+    except ConfigError:
+        return None
+    return KaosLibSpec(str(req), _indexes_for(req, addresses.resolve(context).index_url), RECOMMENDED)
+
+
 def resolve(flag: Optional[str] = None, context: Optional[str] = None, dockerfile_default: Optional[str] = None) -> KaosLibSpec:
     """Choose the kaos-lib requirement (see the module text for the order)."""
     if _local(flag):
@@ -59,7 +75,7 @@ def resolve(flag: Optional[str] = None, context: Optional[str] = None, dockerfil
     found = addresses.resolve(context)
     recommended = addresses.cached_recommended()
     for text, source in ((flag, "--kaos-lib"), (_context_spec(context), f"the context file {context}"),
-                         (recommended, "the version your platform recommends (kept when you signed in)"),
+                         (recommended, RECOMMENDED),
                          (dockerfile_default, "the default of ARG KAOS_LIB_PACKAGE in the Dockerfile")):
         if text:
             try:

@@ -16,6 +16,7 @@ import pathlib
 import re
 import shutil
 import sys
+import urllib.parse
 from typing import Iterable, Optional
 
 import yaml
@@ -23,11 +24,11 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.version import InvalidVersion, Version
 
 from .. import addresses, channel, datasets, lock, testing
-from ..errors import ConfigError, KaosLibError
+from ..errors import KaosLibError
 from ..lint.constants import STEP_KINDS
 from ..lint.matrix import value_problem
 from ..lint.pipeline_reader import UNKNOWN
-from . import dev, envallow, pipeline_engine, pyenv, proc, sample, steps
+from . import dev, envallow, kaoslib, pipeline_engine, pyenv, proc, sample, steps
 from .constants import LOCAL_DIR, LOCAL_RUN_ID, OUTPUT_PRINT_CHARS
 from .dev import setup_step
 
@@ -59,7 +60,7 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
             raise KaosLibError(f"--python {args.python} cannot import kaos_lib: install kaos-lib into that "
                                "environment. Nothing was changed there.")
         if not getattr(args, "offline", False):
-            python_note(args.python, py)
+            python_note(args.python, py, args.context)
         return py
     py = pyenv.venv_python(pyenv.step_env(step.path))
     if not py.is_file():
@@ -77,16 +78,27 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
     return py
 
 
+def _version_of(req: Requirement) -> Optional[str]:
+    """The one version a requirement names: `==X`, or the version in a registry wheel's file name; else None."""
+    if req.url:
+        found = channel._WHEEL_VERSION.search(channel._strip(req.url))
+        return found.group(1) if found else None
+    specs = list(req.specifier)
+    return specs[0].version if len(specs) == 1 and specs[0].operator in ("==", "===") else None
+
+
 def _shown(requirement: Optional[str]) -> str:
-    """The version a requirement pins (`kaos-lib[zitadel]==1.0.0rc35` -> `1.0.0rc35`), else its whole text."""
+    """The version a requirement names (`kaos-lib[zitadel]==1.0.0rc35` -> `1.0.0rc35`, a wheel by its file name),
+    else its whole text."""
     try:
-        req = Requirement(requirement or "")
+        return _version_of(Requirement(requirement or "")) or requirement or ""
     except InvalidRequirement:
         return requirement or ""
-    specs = list(req.specifier)
-    if not req.url and len(specs) == 1 and specs[0].operator in ("==", "==="):
-        return specs[0].version
-    return str(requirement)
+
+
+def _source(text: str) -> str:
+    """A choice's source without a closing remark in brackets, as it is printed inside brackets itself."""
+    return re.sub(r" \([^()]*\)$", "", text)
 
 
 def environment_change(step: steps.StepInfo, args) -> Optional[str]:
@@ -101,32 +113,45 @@ def environment_change(step: steps.StepInfo, args) -> Optional[str]:
     if new is None or ("kaos_lib" in stamp and stamp["kaos_lib"] == new):
         return "its requirements changed"
     old = stamp.get("kaos_lib")
-    return f"kaos-lib {_shown(old) + ' ' if old else ''}→ {_shown(new)} ({spec.source})"
+    return f"kaos-lib {_shown(old) + ' ' if old else ''}→ {_shown(new)} ({_source(spec.source)})"
 
 
-def python_note(shown: str, py: pathlib.Path) -> None:
+def _without_secret(url: str) -> str:
+    """A URL with any user name or password taken out: a printed command never carries a credential."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is None and parts.password is None:
+        return url
+    host = parts.hostname or ""
+    return urllib.parse.urlunsplit(parts._replace(netloc=host + (f":{parts.port}" if parts.port else "")))
+
+
+def install_command(interpreter: str, spec: "kaoslib.KaosLibSpec") -> str:
+    """The pip command that installs `spec` as a step's environment gets it: its package indexes as
+    `--extra-index-url` (as in the environment's requirements file), then the requirement. No credential is in it."""
+    indexes = "".join(f"--extra-index-url {_without_secret(url)} " for url in sorted(set(spec.index_urls)))
+    return f'{interpreter} -m pip install {indexes}"{spec.requirement}"'
+
+
+def python_note(shown: str, py: pathlib.Path, context: Optional[str] = None) -> None:
     """One NOTE when the kaos-lib of `--python` is not the one the platform recommends (kept at sign-in; nothing is
     read from the network). Silent when nothing is recommended or either version cannot be read. Never stops a run."""
-    recommended = addresses.cached_recommended()
-    if not recommended:
+    spec = kaoslib.recommended_spec(context)
+    if spec is None:
         return
-    try:
-        req = channel.requirement(recommended, zitadel=True)
-    except ConfigError:
-        return
-    specs = list(req.specifier)
-    if req.url or not specs:
+    req = Requirement(spec.requirement)
+    want = _version_of(req)
+    if want is None and (req.url or not req.specifier):
         return
     out = proc.run([str(py), "-c", "from importlib.metadata import version; print(version('kaos-lib'))"], timeout=30)
     have = out.stdout.strip() if out.ok else ""
     try:
-        if not have or req.specifier.contains(Version(have), prereleases=True):
+        if not have or (Version(have) == Version(want) if want else req.specifier.contains(Version(have),
+                                                                                           prereleases=True)):
             return
     except InvalidVersion:
         return
-    want = specs[0].version if len(specs) == 1 and specs[0].operator in ("==", "===") else str(req.specifier)
-    print(f'NOTE: {shown} has kaos-lib {have}; your platform recommends {want}. To use it: '
-          f'{shown} -m pip install "{req}"', file=sys.stderr)
+    print(f"NOTE: {shown} has kaos-lib {have}; your platform recommends {want or req.specifier}. To use it: "
+          f"{install_command(shown, spec)}", file=sys.stderr)
 
 
 def compose_params(root: pathlib.Path, args, local: pathlib.Path, note_existing: bool = True) -> str:
