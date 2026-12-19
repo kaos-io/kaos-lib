@@ -53,12 +53,13 @@ def stamp(folder: pathlib.Path) -> dict:
             "manifest": manifest}
 
 
-def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
+def _change(record: dict, folder: pathlib.Path, strict: bool = False) -> Optional[str]:
     """What changed in ``folder`` since ``record`` was stamped, in a few words, or None when it is the same folder.
 
     A record with ``manifest``: the same inode and device, and every file it lists is there with the same size. Files
     added since (a cache a later step wrote) do not count. A record without one (kaos-lib 0.5.0rc34 and earlier):
-    inode, device, file count and bytes all equal, as they were judged then."""
+    inode, device, file count and bytes all equal, as they were judged then. ``strict``: a file the record does not
+    list counts too (the overwrite guard of ``fetch``: a folder holding a file of the user's is never deleted)."""
     try:
         st = os.stat(folder)
     except OSError:
@@ -82,6 +83,10 @@ def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
                 return f"{path} is missing"
             if found.st_size != size:
                 return f"{path} changed size"
+        if strict:
+            added = sorted(set(stamp(folder)["manifest"]) - set(manifest))
+            if added:
+                return f"{added[0]} was added"
         return None
     except OSError:
         return "the folder could not be read"
@@ -89,9 +94,9 @@ def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
         return "its record could not be read"
 
 
-def _stamped(record: dict, folder: pathlib.Path) -> bool:
+def _stamped(record: dict, folder: pathlib.Path, strict: bool = False) -> bool:
     """Whether ``record`` carries the stamp of ``folder`` as it is now (see ``_change``)."""
-    return _change(record, folder) is None
+    return _change(record, folder, strict) is None
 
 
 def cache_root() -> pathlib.Path:
@@ -126,17 +131,28 @@ def marker_matches(directory: pathlib.Path, repo: str, commit: str, prefix: Opti
 
 
 def _marker_belongs(directory: pathlib.Path) -> bool:
-    """Whether the sibling marker is there and was written for the folder that is there now."""
+    """Whether the sibling marker is there and was written for the folder that is there now, holding exactly the files
+    it lists: the guard before a copy is replaced, so a file the user added is never deleted."""
     try:
-        return directory.is_dir() and _stamped(json.loads(marker_file(directory).read_text()), directory)
+        return directory.is_dir() and _stamped(json.loads(marker_file(directory).read_text()), directory, strict=True)
     except (OSError, ValueError, AttributeError):
         return False
 
 
-def restamp(directory: pathlib.Path) -> None:
-    """Write the folder's stamp into its marker again: a layout's hook adds files to the copy after it was fetched."""
+def restamp(directory: pathlib.Path, fetched: bool = False) -> None:
+    """Write the folder's stamp into its marker again: a layout's hook adds files to the copy after it was fetched.
+
+    ``fetched`` (the copy was just downloaded, so every file in it is the copy's or the hook's): the whole stamp. On a
+    copy that is reused, the files it lists stay as they are: a file added since (a cache, a file of the user's) is
+    never taken in, and only the files it lists get their size again (the hook rewrote its own entry file)."""
     path = marker_file(directory)
-    path.write_text(json.dumps({**json.loads(path.read_text()), **stamp(directory)}))
+    marker = json.loads(path.read_text())
+    now = stamp(directory)
+    listed = marker.get("manifest")
+    if not fetched and isinstance(listed, dict):
+        manifest = {p: now["manifest"][p] for p in listed if p in now["manifest"]}
+        now = {**now, "manifest": manifest, "files": len(manifest), "bytes": sum(manifest.values())}
+    path.write_text(json.dumps({**marker, **now}))
 
 
 def staged_info(staged: pathlib.Path) -> dict:
@@ -164,11 +180,11 @@ def staged_dir(commit: str, required: Optional[str] = None, *, repo: str,
         return None
     for staged in sorted(p for p in pathlib.Path(raw).iterdir() if p.is_dir()):
         info = staged_info(staged)
-        if "inode" in info and not _stamped(info, staged):      # written by kaos-lib (a local run); the platform's has none
-            continue
         if (info.get("commit"), info.get("owner") or None) != (commit, owner or None):
             continue
         if repo != info.get("repo") and repo not in (info.get("also_repos") or []):   # also_repos: kaos-lib's local record only
+            continue
+        if "inode" in info and not _stamped(info, staged):      # written by kaos-lib (a local run); the platform's has none
             continue
         if info.get("full") is True and (not required or (staged / required).is_file()):
             return staged

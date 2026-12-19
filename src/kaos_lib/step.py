@@ -510,8 +510,9 @@ def _kept_and_changed(step: Step, name: str, repo: str, commit: str, owner: Opti
     changed = local.staged_changed(commit, repo=repo, owner=owner)
     if not changed:
         return
-    what = changed[1]
+    folder, what = changed
     found = [(s, i) for s, i, w in _entries(step) if (w.repo, w.commit) == (repo, commit)]
+    found.sort(key=lambda f: f[1] is None or folder.name != f"{name}.{f[1]}")    # items of one content: the changed one
     if not found:
         _fail(f"input '{name}' ({repo}) was changed since it was kept here ({what}); run the step that writes it "
               "again.")

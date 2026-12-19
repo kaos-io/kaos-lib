@@ -195,7 +195,7 @@ class Layout:
         commit = datasets.resolve(ref, client, commit)
         pre = (prefix.strip("/") + "/") if prefix and prefix.strip("/") else None
         target = pathlib.Path(dest) if dest else local.cache_dir(ref.repo, commit, pre, ref.owner)
-        staged = local.staged_dir(commit, repo=ref.repo, owner=ref.owner)
+        staged, fetched = local.staged_dir(commit, repo=ref.repo, owner=ref.owner), False
         if staged and (not pre or (staged / pre).is_dir()):
             data = staged / pre if pre else staged
         elif local.marker_matches(target, ref.repo, commit, pre, owner=ref.owner, include=self.include):
@@ -207,10 +207,10 @@ class Layout:
             what = f" ({', '.join(include)})" if include else (f" under {pre}" if pre else "")
             local.fetch(client, ref.repo, commit, prefixes, target, pre, strip=pre or "", owner=ref.owner,
                         include=include, keep=keep, empty_message=f"{ref} holds no files{what}.")
-            data = target
+            data, fetched = target, True
         entry = self.entry_of(data, target)
         if data == target:
-            local.restamp(target)
+            local.restamp(target, fetched)
         return entry
 
     def entry_of(self, data: pathlib.Path, target: pathlib.Path) -> pathlib.Path:

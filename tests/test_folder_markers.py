@@ -47,6 +47,38 @@ def test_a_recreated_folder_is_not_read_as_a_copy(lake, client, tmp_path):
         _materialize(client, "dataset-m1", dest)
 
 
+def test_a_copy_in_a_folder_of_yours_with_a_file_you_added_is_never_replaced(lake, client, tmp_path):
+    dest = tmp_path / "mine"
+    _materialize(client, "dataset-m1", dest)
+    (dest / "extra.txt").write_text("added later")
+    assert not local._marker_belongs(dest)
+    with pytest.raises(DatasetError, match="not a kaos-lib dataset copy"):
+        _materialize(client, "dataset-m2", dest)
+    assert (dest / "extra.txt").read_text() == "added later"
+
+
+def test_reading_a_copy_again_never_takes_a_file_you_added_into_its_record(lake, client, tmp_path):
+    dest = tmp_path / "mine"
+    _materialize(client, "dataset-m1", dest)
+    (dest / "my-notes.txt").write_text("user work")
+    _materialize(client, "dataset-m1", dest)                # the same version: reused, and its record written again
+    assert "my-notes.txt" not in json.loads(local.marker_file(dest).read_text())["manifest"]
+    with pytest.raises(DatasetError, match="not a kaos-lib dataset copy"):
+        _materialize(client, "dataset-m2", dest)
+    assert (dest / "my-notes.txt").read_text() == "user work"
+
+
+def test_a_cache_file_added_to_a_cached_copy_may_change_without_a_new_download(lake, client):
+    ref = datasets.DatasetRef("dataset-m1", "latest")
+    first = datasets.materialize(ref, layout="raw", client=client)
+    (first / "train.cache").write_bytes(b"c")
+    assert datasets.materialize(ref, layout="raw", client=client) == first    # reused, record written again
+    (first / "train.cache").write_bytes(b"a longer cache")
+    commit = datasets.resolve(ref, client, None)
+    assert local.marker_matches(first, "dataset-m1", commit)
+    assert "train.cache" not in json.loads(local.marker_file(first).read_text())["manifest"]
+
+
 def test_a_marker_next_to_a_folder_that_changed_is_not_a_marker(lake, client, tmp_path):
     dest = tmp_path / "mine"
     _materialize(client, "dataset-m1", dest)
@@ -59,7 +91,8 @@ def test_a_downloaded_copy_with_an_added_file_is_still_the_copy(lake, client, tm
     _materialize(client, "dataset-m1", dest)
     commit = datasets.resolve(datasets.DatasetRef("dataset-m1", "latest"), client, None)
     (dest / "extra.cache").write_text("added later")
-    assert local._marker_belongs(dest) and local.marker_matches(dest, "dataset-m1", commit)
+    assert local.marker_matches(dest, "dataset-m1", commit)              # read again: the copy, no new download
+    assert not local._marker_belongs(dest)                               # but never replaced with the file in it
     assert "extra.cache" not in json.loads(local.marker_file(dest).read_text())["manifest"]
     assert local.marker_file(dest).name not in json.loads(local.marker_file(dest).read_text())["manifest"]
 

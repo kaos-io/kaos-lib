@@ -415,6 +415,17 @@ def test_a_kept_output_of_an_earlier_step_that_was_deleted_stops_the_step_naming
     assert "downloading" not in capsys.readouterr().out
 
 
+def test_a_changed_kept_item_of_a_matrix_step_names_that_item(monkeypatch, tmp_path):
+    context = fixture("context-matrix-upstream")
+    write = context["upstream"]["train"]["items"][3]["result"]["writes"][0]      # item 0 wrote the same commit
+    folder = _kept_here(tmp_path, monkeypatch, "model.3", write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    (folder / "data.yaml").unlink()
+    with pytest.raises(StepError) as err:
+        step.input("model", item=3)
+    assert str(err.value).endswith("run `kaosctl step run train --matrix-index 3` again.")
+
+
 def test_a_changed_kept_input_with_no_known_step_names_the_input_and_its_repository(monkeypatch, lake, tmp_path):
     context = lake.context("context-no-upstream")
     read = context["ledger"]["reads"][0]
