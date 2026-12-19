@@ -614,7 +614,7 @@ def test_a_kept_output_a_later_step_adds_files_to_is_read_again_without_a_downlo
     assert "downloading" not in text and "does not exist any more" not in text
 
 
-@pytest.mark.parametrize("action,what", [("delete", "a.jpg is missing"), ("resize", "b.jpg changed size")])
+@pytest.mark.parametrize("action,what", [("delete", "a.jpg is missing"), ("resize", "b.jpg changed")])
 def test_a_kept_output_a_later_step_changed_stops_the_next_run_naming_the_step_to_run_again(repo, images, capsys,
                                                                                              action, what):
     _grow_repo(repo, action)

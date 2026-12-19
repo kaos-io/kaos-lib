@@ -385,7 +385,7 @@ def test_a_kept_output_of_an_earlier_step_is_read_with_added_files_and_lakefs_is
 
 @pytest.mark.parametrize("change,what", [
     (lambda f: (f / "labels" / "a.txt").unlink(), "labels/a.txt is missing"),
-    (lambda f: (f / "data.yaml").write_bytes(b"names: [x, y]\n"), "data.yaml changed size"),
+    (lambda f: (f / "data.yaml").write_bytes(b"names: [x, y]\n"), "data.yaml changed"),
 ])
 def test_a_kept_output_of_an_earlier_step_that_changed_stops_the_step_naming_that_step(monkeypatch, lake, tmp_path,
                                                                                        capsys, change, what):

@@ -1,7 +1,9 @@
 """A sibling marker counts only for the folder it was written for: a folder the engineer deleted and re-created is
 neither overwritten nor read as a copy."""
 import json
+import os
 import shutil
+import time
 
 import pytest
 
@@ -38,7 +40,8 @@ def test_a_recreated_folder_is_not_read_as_a_copy(lake, client, tmp_path):
     ref = datasets.DatasetRef("dataset-m1", "latest")
     commit = datasets.resolve(ref, client, None)
     assert local.marker_matches(dest, "dataset-m1", commit)
-    shutil.rmtree(dest)
+    time.sleep(0.05)       # re-created later: Linux file times move in clock ticks (up to 10 ms), and Linux often
+    shutil.rmtree(dest)    # hands the new folder and file the old inodes, so only the time tells them apart
     dest.mkdir()
     (dest / "a.txt").write_bytes(b"A")                  # even with a file of the same name and size
     (dest / "other.txt").write_bytes(b"x")
@@ -103,7 +106,8 @@ def test_the_stamp_lists_every_file_by_its_path_with_its_size(tmp_path):
     (folder / "data.yaml").write_bytes(b"abc")
     (folder / "labels" / "val" / "a.txt").write_bytes(b"12345")
     s = local.stamp(folder)
-    assert s["manifest"] == {"data.yaml": 3, "labels/val/a.txt": 5}
+    times = {p: os.lstat(folder / p).st_mtime_ns for p in ("data.yaml", "labels/val/a.txt")}
+    assert s["manifest"] == {"data.yaml": [3, times["data.yaml"]], "labels/val/a.txt": [5, times["labels/val/a.txt"]]}
     assert (s["files"], s["bytes"]) == (2, 8) and {"inode", "device"} <= set(s)
 
 
@@ -131,7 +135,7 @@ def test_a_kept_folder_with_added_files_is_still_found(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("change,what", [
     (lambda f: (f / "labels" / "val" / "a.txt").unlink(), "labels/val/a.txt is missing"),
-    (lambda f: (f / "data.yaml").write_bytes(b"abcd"), "data.yaml changed size"),
+    (lambda f: (f / "data.yaml").write_bytes(b"abcd"), "data.yaml changed"),
 ])
 def test_a_kept_folder_that_lost_or_changed_a_file_is_not_found_and_says_what_changed(tmp_path, monkeypatch,
                                                                                        change, what):
@@ -173,10 +177,58 @@ def test_a_kept_folder_that_is_gone_while_its_record_stays_is_said_to_be_gone(tm
 def test_a_record_listing_a_path_outside_its_folder_is_not_read(tmp_path, monkeypatch, bad):
     folder = _kept(tmp_path, monkeypatch)
     record = json.loads(local.staged_marker(folder).read_text())
-    record["manifest"][bad] = 1
+    record["manifest"][bad] = [1, 0]
     local.staged_marker(folder).write_text(json.dumps(record))
     assert local.staged_dir("c1", repo="dataset-x") is None
     assert local.staged_changed("c1", repo="dataset-x") == (folder, "its record could not be read")
+
+
+def test_a_folder_made_again_with_the_same_inode_is_told_apart_by_the_times_of_its_files(tmp_path, monkeypatch):
+    """Linux often gives a re-created folder the inode of the deleted one: same inode, device, names and sizes."""
+    folder = _kept(tmp_path, monkeypatch)
+    record = json.loads(local.staged_marker(folder).read_text())
+    record["manifest"] = {p: [size, mtime - 1_000_000] for p, (size, mtime) in record["manifest"].items()}
+    local.staged_marker(folder).write_text(json.dumps(record))      # as if written for the folder deleted before
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, "data.yaml changed")
+
+
+def test_a_file_rewritten_with_the_same_size_is_a_change(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch)
+    before = os.lstat(folder / "data.yaml").st_mtime_ns
+    (folder / "data.yaml").write_bytes(b"xyz")
+    os.utime(folder / "data.yaml", ns=(before + 5_000_000, before + 5_000_000))
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, "data.yaml changed")
+
+
+def test_a_record_with_sizes_only_is_judged_like_one_without_a_list(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch)
+    record = json.loads(local.staged_marker(folder).read_text())
+    record["manifest"] = {p: size for p, (size, _) in record["manifest"].items()}   # never released (sizes only)
+    local.staged_marker(folder).write_text(json.dumps(record))
+    assert local.staged_dir("c1", repo="dataset-x") == folder
+    (folder / "labels" / "train.cache").write_bytes(b"c")
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, "its files changed")
+
+
+def test_a_reused_copy_takes_in_only_the_entry_file_its_hook_rewrote(tmp_path):
+    folder = tmp_path / "copy"
+    folder.mkdir()
+    (folder / "data.yaml").write_text("path: x\n")
+    (folder / "a.txt").write_text("a")
+    local.marker_file(folder).write_text(json.dumps({"repo": "r", "commit": "c", **local.stamp(folder)}))
+    later = os.lstat(folder / "a.txt").st_mtime_ns + 7_000_000
+    (folder / "data.yaml").write_text("path: /abs/copy\n")             # the hook's rewrite
+    os.utime(folder / "data.yaml", ns=(later, later))
+    os.utime(folder / "a.txt", ns=(later, later))                       # anything else that changed
+    (folder / "user.txt").write_text("u")
+    local.restamp(folder, entry=folder / "data.yaml")
+    listed = json.loads(local.marker_file(folder).read_text())["manifest"]
+    assert set(listed) == {"data.yaml", "a.txt"}
+    assert listed["data.yaml"] == [os.lstat(folder / "data.yaml").st_size, later]
+    assert listed["a.txt"][1] != later and not local.marker_matches(folder, "r", "c")
 
 
 def test_a_platform_record_is_never_said_to_have_changed(tmp_path, monkeypatch):

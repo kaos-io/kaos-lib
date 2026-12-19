@@ -210,7 +210,7 @@ class Layout:
             data, fetched = target, True
         entry = self.entry_of(data, target)
         if data == target:
-            local.restamp(target, fetched)
+            local.restamp(target, fetched, entry)
         return entry
 
     def entry_of(self, data: pathlib.Path, target: pathlib.Path) -> pathlib.Path:

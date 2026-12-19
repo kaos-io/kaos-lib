@@ -41,25 +41,41 @@ def staged_marker(folder: pathlib.Path) -> pathlib.Path:
 
 def stamp(folder: pathlib.Path) -> dict:
     """What identifies the folder that is there now: its inode and device, how many files and bytes it holds, and
-    ``manifest``, every file by its path below the folder (``/`` between parts) with its size. Deleting and
-    re-creating a folder changes its inode, so a marker that carries the stamp belongs to one folder only."""
+    ``manifest``, every file by its path below the folder (``/`` between parts) with ``[size, mtime_ns]``.
+
+    Deleting and re-creating a folder changes its inode on most systems, but Linux often hands the same inode to the
+    new folder; the files' times tell the new files from the old ones."""
     st = os.stat(folder)
     manifest = {}
     for parent, _, names in os.walk(folder):
         for name in names:
             path = os.path.join(parent, name)
-            manifest[os.path.relpath(path, folder).replace(os.sep, "/")] = os.lstat(path).st_size
-    return {"inode": st.st_ino, "device": st.st_dev, "files": len(manifest), "bytes": sum(manifest.values()),
-            "manifest": manifest}
+            found = os.lstat(path)
+            manifest[os.path.relpath(path, folder).replace(os.sep, "/")] = [found.st_size, found.st_mtime_ns]
+    return {"inode": st.st_ino, "device": st.st_dev, "files": len(manifest),
+            "bytes": sum(size for size, _ in manifest.values()), "manifest": manifest}
+
+
+def _listed(record: dict) -> Optional[dict]:
+    """The record's ``manifest`` when it has this kaos-lib's shape (``{path: [size, mtime_ns]}``), else None: a record
+    with none (kaos-lib 0.5.0rc34 and earlier) or with sizes only (never released) is judged as one without."""
+    manifest = record.get("manifest")
+    if not isinstance(manifest, dict):
+        return None
+    for entry in manifest.values():
+        if not (isinstance(entry, list) and len(entry) == 2 and all(type(v) is int for v in entry)):
+            return None
+    return manifest
 
 
 def _change(record: dict, folder: pathlib.Path, strict: bool = False) -> Optional[str]:
     """What changed in ``folder`` since ``record`` was stamped, in a few words, or None when it is the same folder.
 
-    A record with ``manifest``: the same inode and device, and every file it lists is there with the same size. Files
-    added since (a cache a later step wrote) do not count. A record without one (kaos-lib 0.5.0rc34 and earlier):
-    inode, device, file count and bytes all equal, as they were judged then. ``strict``: a file the record does not
-    list counts too (the overwrite guard of ``fetch``: a folder holding a file of the user's is never deleted)."""
+    A record with ``manifest``: the same inode and device, and every file it lists is there with the same size and
+    modification time. Files added since (a cache a later step wrote) do not count. A record without one (kaos-lib
+    0.5.0rc34 and earlier): inode, device, file count and bytes all equal, as they were judged then. ``strict``: a
+    file the record does not list counts too (the overwrite guard of ``fetch``: a folder holding a file of the
+    user's is never deleted)."""
     try:
         st = os.stat(folder)
     except OSError:
@@ -67,12 +83,12 @@ def _change(record: dict, folder: pathlib.Path, strict: bool = False) -> Optiona
     try:
         if (record.get("inode"), record.get("device")) != (st.st_ino, st.st_dev):
             return "the folder was deleted and made again"
-        manifest = record.get("manifest")
-        if not isinstance(manifest, dict):
+        manifest = _listed(record)
+        if manifest is None:
             now = stamp(folder)
             same = all(record.get(key) == now[key] for key in ("inode", "device", "files", "bytes"))
             return None if same else "its files changed"
-        for path, size in manifest.items():
+        for path, (size, mtime) in manifest.items():
             if pathlib.PurePosixPath(path).is_absolute() or ".." in pathlib.PurePosixPath(path).parts:
                 return "its record could not be read"      # a path outside the folder: not one kaos-lib wrote
             try:
@@ -81,8 +97,8 @@ def _change(record: dict, folder: pathlib.Path, strict: bool = False) -> Optiona
                 return f"{path} is missing"
             if not stat.S_ISREG(found.st_mode) and not stat.S_ISLNK(found.st_mode):
                 return f"{path} is missing"
-            if found.st_size != size:
-                return f"{path} changed size"
+            if (found.st_size, found.st_mtime_ns) != (size, mtime):
+                return f"{path} changed"
         if strict:
             added = sorted(set(stamp(folder)["manifest"]) - set(manifest))
             if added:
@@ -139,20 +155,29 @@ def _marker_belongs(directory: pathlib.Path) -> bool:
         return False
 
 
-def restamp(directory: pathlib.Path, fetched: bool = False) -> None:
-    """Write the folder's stamp into its marker again: a layout's hook adds files to the copy after it was fetched.
+def restamp(directory: pathlib.Path, fetched: bool = False, entry: Optional[pathlib.Path] = None) -> None:
+    """Write the folder's stamp into its marker again: a layout's hook writes its entry file into the copy.
 
     ``fetched`` (the copy was just downloaded, so every file in it is the copy's or the hook's): the whole stamp. On a
-    copy that is reused, the files it lists stay as they are: a file added since (a cache, a file of the user's) is
-    never taken in, and only the files it lists get their size again (the hook rewrote its own entry file)."""
+    copy that is reused (it was checked just before), the files it lists stay as they were recorded: a file added
+    since (a cache, a file of the user's) is never taken in, and a listed file is never refreshed, except ``entry``,
+    the file the hook itself may have just rewritten (yolo: ``data.yaml`` with ``path:``)."""
     path = marker_file(directory)
     marker = json.loads(path.read_text())
-    now = stamp(directory)
-    listed = marker.get("manifest")
-    if not fetched and isinstance(listed, dict):
-        manifest = {p: now["manifest"][p] for p in listed if p in now["manifest"]}
-        now = {**now, "manifest": manifest, "files": len(manifest), "bytes": sum(manifest.values())}
-    path.write_text(json.dumps({**marker, **now}))
+    manifest = _listed(marker)
+    if fetched or manifest is None:
+        path.write_text(json.dumps({**marker, **stamp(directory)}))
+        return
+    try:
+        rel = pathlib.Path(entry).resolve().relative_to(directory.resolve()).as_posix() if entry else None
+    except ValueError:
+        rel = None                                       # the entry is written elsewhere: nothing of the copy changed
+    if rel in manifest:
+        found = os.lstat(directory / rel)
+        manifest = {**manifest, rel: [found.st_size, found.st_mtime_ns]}
+    st = os.stat(directory)
+    path.write_text(json.dumps({**marker, "inode": st.st_ino, "device": st.st_dev, "files": len(manifest),
+                                "bytes": sum(size for size, _ in manifest.values()), "manifest": manifest}))
 
 
 def staged_info(staged: pathlib.Path) -> dict:

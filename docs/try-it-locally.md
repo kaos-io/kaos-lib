@@ -78,7 +78,7 @@ Done: hello-world exited 0. Next: kaosctl step run <the step that needs hello-wo
 A step that needs an earlier step finds that step's last local result, so run them in order. A step that reads the output of a step in `needs=` needs no `--input` for it, as long as that name is not in the step's own `inputs=`.
 To feed a folder that is already in `.kaos/local/staged/<name>` (for example an earlier step's output) to `--input <name>`, give it as it is: it is used where it is. Nothing is copied or deleted; only its record is updated.
 kaos-lib 0.5.0rc28 and earlier delete that folder: copy it outside `.kaos/local/staged/` first and pass the copy.
-A kept output stays usable when a later step adds files to it, such as the caches a training step writes next to its labels. When a step deletes a file of it, changes the size of a file, or deletes the whole folder, the next run stops and names the step to run again: run that step again with `kaosctl step run <step>`. A file rewritten with the same size is not noticed.
+A kept output stays usable when a later step adds files to it, such as the caches a training step writes next to its labels. When a step deletes or changes a file of it, or deletes the whole folder, the next run stops and names the step to run again: run that step again with `kaosctl step run <step>`.
 Nothing is uploaded: outputs
 stay in `.kaos/local/staged/<name>/`. Every flag, and what `--params-file` and `--python` do, is in the
 [Reference](reference.md#kaosctl-step-run).
