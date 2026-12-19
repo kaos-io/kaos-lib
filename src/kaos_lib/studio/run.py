@@ -16,16 +16,19 @@ import pathlib
 import re
 import shutil
 import sys
+import urllib.parse
 from typing import Iterable, Optional
 
 import yaml
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.version import InvalidVersion, Version
 
-from .. import datasets, lock, testing
+from .. import addresses, channel, datasets, lock, testing
 from ..errors import KaosLibError
 from ..lint.constants import STEP_KINDS
 from ..lint.matrix import value_problem
 from ..lint.pipeline_reader import UNKNOWN
-from . import envallow, pipeline_engine, pyenv, proc, sample, steps
+from . import dev, envallow, kaoslib, pipeline_engine, pyenv, proc, sample, steps
 from .constants import LOCAL_DIR, LOCAL_RUN_ID, OUTPUT_PRINT_CHARS
 from .dev import setup_step
 
@@ -47,7 +50,8 @@ def local_dir(root: pathlib.Path) -> pathlib.Path:
 
 def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
     """The step's Python: `--python` as given (nothing is built), else the step's environment in the cache folder,
-    set up first (as `kaosctl dev` would) when it is not there."""
+    set up first (as `kaosctl dev` would) when it is not there, and set up again when it no longer holds the kaos-lib
+    it should (see `environment_change`). `--offline`, or no platform kept: used as it is."""
     if args.python:
         py = pathlib.Path(os.path.abspath(args.python))      # the step starts in its own folder: a relative path would not resolve
         if not py.is_file():
@@ -55,14 +59,124 @@ def ensure_environment(step: steps.StepInfo, args) -> pathlib.Path:
         if not proc.run([str(py), "-c", "import kaos_lib"]).ok:
             raise KaosLibError(f"--python {args.python} cannot import kaos_lib: install kaos-lib into that "
                                "environment. Nothing was changed there.")
+        if not getattr(args, "offline", False):
+            python_note(args.python, py, args.kaos_lib, args.context)
         return py
     py = pyenv.venv_python(pyenv.step_env(step.path))
     if not py.is_file():
         print(f"{step.name} has no environment yet: setting it up (kaosctl dev --step {step.name}) ...")
-        outcome = setup_step(step, args.kaos_lib, args.context, pyenv.find_uv())
-        if outcome.status == "failed":
-            raise KaosLibError(f"cannot set up the environment of {step.name}: {outcome.detail}")
+    elif getattr(args, "offline", False) or not addresses.cached_recommended():
+        return py
+    else:
+        change = environment_change(step, args)
+        if change is None:
+            return py
+        print(f"{step.name}: the environment is set up again: {change}")
+    outcome = setup_step(step, args.kaos_lib, args.context, pyenv.find_uv())
+    if outcome.status == "failed":
+        raise KaosLibError(f"cannot set up the environment of {step.name}: {outcome.detail}")
     return py
+
+
+def _version_of(req: Requirement) -> Optional[str]:
+    """The one version a requirement names: `==X`, or the version in a registry wheel's file name; else None."""
+    if req.url:
+        return channel.wheel_version(req.url)
+    specs = list(req.specifier)
+    return specs[0].version if len(specs) == 1 and specs[0].operator in ("==", "===") else None
+
+
+def _shown(requirement: Optional[str]) -> str:
+    """The version a requirement names (`kaos-lib[zitadel]==1.0.0rc35` -> `1.0.0rc35`, a wheel by its file name),
+    else its whole text."""
+    try:
+        req = Requirement(requirement or "")
+    except InvalidRequirement:
+        return requirement or ""
+    if (req.url or "").startswith("file:"):
+        return "from a path on this machine"
+    return _version_of(req) or requirement or ""
+
+
+def _source(text: str) -> str:
+    """A choice's source without a closing remark in brackets, as it is printed inside brackets itself."""
+    return re.sub(r" \([^()]*\)$", "", text)
+
+
+def environment_change(step: steps.StepInfo, args) -> Optional[str]:
+    """What changed since the step's environment was set up, in words, or None when it is to be used as it is. Reads
+    files only (the step's, the environment's stamp, the kept recommendation): no program is started.
+
+    Only two things set an existing environment up again: its kaos-lib was not chosen by you (the platform's
+    recommendation, the Dockerfile's default, kaosctl's own version, or an older kaosctl kept no source) and the
+    platform now recommends another; or this run names a kaos-lib itself (`--kaos-lib`,
+    or `--context` with a `kaosLib.spec`) that the environment does not hold. A kaos-lib you chose with `kaosctl dev`
+    is left alone by a plain `step run`. A kaos-lib that cannot be chosen keeps the environment as it is, unless this
+    run named `--kaos-lib` or `--context`: then the error is the one `kaosctl dev` gives."""
+    try:
+        _, spec, text = dev.step_requirements(step, args.kaos_lib, args.context)
+    except KaosLibError:
+        if args.kaos_lib or args.context:
+            raise
+        return None
+    if spec is None:                          # a step without kaos-lib does not follow the platform
+        return None
+    venv = pyenv.step_env(step.path)
+    if pyenv.holds(venv, text):
+        return None
+    stamp = pyenv.read_stamp(venv)
+    same_kaos_lib = "kaos_lib" in stamp and stamp["kaos_lib"] == spec.requirement
+    if spec.kind not in kaoslib.CHOSEN:
+        if stamp.get("kaos_lib_source") in kaoslib.CHOSEN or same_kaos_lib:
+            return None
+    if same_kaos_lib:
+        return "its requirements changed"
+    old = stamp.get("kaos_lib")
+    return f"kaos-lib {_shown(old) + ' ' if old else ''}→ {_shown(spec.requirement)} ({_source(spec.source)})"
+
+
+def _without_secret(url: str) -> str:
+    """A URL with any user name or password taken out: a printed command never carries a credential."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.username is None and parts.password is None:
+        return url
+    host = parts.hostname or ""
+    return urllib.parse.urlunsplit(parts._replace(netloc=host + (f":{parts.port}" if parts.port else "")))
+
+
+def install_command(interpreter: str, spec: "kaoslib.KaosLibSpec") -> str:
+    """The pip command that installs `spec` as a step's environment gets it: its package indexes as
+    `--extra-index-url` (as in the environment's requirements file), then the requirement. No credential is in it."""
+    indexes = "".join(f"--extra-index-url {_without_secret(url)} " for url in sorted(set(spec.index_urls)))
+    return f'{interpreter} -m pip install {indexes}"{spec.requirement}"'
+
+
+def python_note(shown: str, py: pathlib.Path, flag: Optional[str] = None, context: Optional[str] = None) -> None:
+    """One NOTE when the kaos-lib of `--python` is not the one `--kaos-lib`, the context file or the platform's kept
+    recommendation names (in the order `kaosctl dev` uses; nothing is read from the network). Silent when none names
+    one, when it cannot be chosen, or when either version cannot be read. Never stops a run."""
+    try:
+        spec = kaoslib.chosen_or_recommended(flag, context)
+    except KaosLibError:
+        return
+    if spec is None:
+        return
+    req = Requirement(spec.requirement)
+    want = _version_of(req)
+    if want is None and (req.url or not req.specifier):
+        return
+    out = proc.run([str(py), "-c", "from importlib.metadata import version; print(version('kaos-lib'))"], timeout=30)
+    have = out.stdout.strip() if out.ok else ""
+    try:
+        if not have or (Version(have) == Version(want) if want else req.specifier.contains(Version(have),
+                                                                                           prereleases=True)):
+            return
+    except InvalidVersion:
+        return
+    names = {"--kaos-lib": "--kaos-lib asks for", "--context": f"the context file {context} names"}.get(
+        spec.kind, "your platform recommends")
+    print(f"NOTE: {shown} has kaos-lib {have}; {names} {want or req.specifier}. To use it: "
+          f"{install_command(shown, spec)}", file=sys.stderr)
 
 
 def compose_params(root: pathlib.Path, args, local: pathlib.Path, note_existing: bool = True) -> str:

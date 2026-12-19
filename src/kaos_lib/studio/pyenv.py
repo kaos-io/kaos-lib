@@ -87,17 +87,37 @@ def fingerprint(requirements_text: str, minor: str) -> str:
 
 def _read_stamp(venv: pathlib.Path) -> dict:
     try:
-        return json.loads((venv / STAMP).read_text())
+        stamp = json.loads((venv / STAMP).read_text())
     except (OSError, ValueError):
         return {}
+    return stamp if isinstance(stamp, dict) else {}
+
+
+def read_stamp(venv: pathlib.Path) -> dict:
+    """What the environment was last set up from: {fingerprint, python, kaos_lib?, kaos_lib_source?}. `kaos_lib` (the
+    kaos-lib requirement, None for a step without kaos-lib) and `kaos_lib_source` (one of `kaoslib.KINDS`) are missing
+    from an environment an older kaosctl made."""
+    return _read_stamp(venv)
+
+
+def holds(venv: pathlib.Path, requirements_text: str) -> bool:
+    """True when the environment was set up from exactly `requirements_text`. Reads two files and starts no program:
+    the Python minor version is the one kept in the stamp, not asked of an interpreter."""
+    stamp = _read_stamp(venv)
+    python = stamp.get("python")
+    return (venv_python(venv).is_file() and isinstance(python, str) and bool(python)
+            and stamp.get("fingerprint") == fingerprint(requirements_text, _minor(python)))
 
 
 def _is_venv(path: pathlib.Path) -> bool:
     return (path / "pyvenv.cfg").is_file()
 
 
-def ensure_env(venv: pathlib.Path, requirements_text: str, python: str, uv: Optional[str]) -> EnvResult:
-    """Create or update the environment `venv` so that it holds exactly `requirements_text`; idempotent."""
+def ensure_env(venv: pathlib.Path, requirements_text: str, python: str, uv: Optional[str],
+               kaos_lib: Optional[str] = None, kaos_lib_source: Optional[str] = None) -> EnvResult:
+    """Create or update the environment `venv` so that it holds exactly `requirements_text`; idempotent. `kaos_lib`,
+    the kaos-lib requirement in it, and `kaos_lib_source`, where it came from, are kept in the stamp so a later
+    change can name the old one, and `step run` knows whether it may follow the platform."""
     version = interpreter_version(python)
     key = fingerprint(requirements_text, _minor(version))
     existing = venv_python(venv).is_file() and _is_venv(venv)
@@ -120,7 +140,8 @@ def ensure_env(venv: pathlib.Path, requirements_text: str, python: str, uv: Opti
     installed = _install(venv, req_file, uv)
     if not installed.ok:
         return EnvResult("failed", version, "installing the dependencies failed (output below)", installed.text)
-    (venv / STAMP).write_text(json.dumps({"fingerprint": key, "python": version}))
+    (venv / STAMP).write_text(json.dumps({"fingerprint": key, "python": version, "kaos_lib": kaos_lib,
+                                             "kaos_lib_source": kaos_lib_source}))
     _ignore_everything(venv)
     return EnvResult("updated" if existing else "created", version)
 

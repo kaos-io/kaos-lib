@@ -25,6 +25,13 @@ class KaosLibSpec:
     requirement: str
     index_urls: list
     source: str
+    kind: str = ""              # where it came from, kept in the environment's stamp: one of KINDS
+
+
+# The kinds of `KaosLibSpec.kind`. `step run` lets an environment follow the platform's recommendation unless its
+# kaos-lib is one you chose (--kaos-lib, --context): that one is left as it is until you name another.
+KINDS = ("--kaos-lib", "--context", "recommended", "dockerfile", "own-version")
+CHOSEN = ("--kaos-lib", "--context")
 
 
 def _context_spec(path: Optional[str]) -> Optional[str]:
@@ -49,7 +56,25 @@ def _local(text: Optional[str]) -> Optional[KaosLibSpec]:
     path = pathlib.Path(text).expanduser() if text else None
     if path is None or not path.exists():
         return None
-    return KaosLibSpec(f"{channel.DIST}[zitadel] @ {path.resolve().as_uri()}", [], "--kaos-lib (a path on this machine)")
+    return KaosLibSpec(f"{channel.DIST}[zitadel] @ {path.resolve().as_uri()}", [], "--kaos-lib (a path on this machine)",
+                       "--kaos-lib")
+
+
+RECOMMENDED = "the version your platform recommends (kept when you signed in)"
+
+
+def recommended_spec(context: Optional[str] = None) -> Optional[KaosLibSpec]:
+    """The kept recommendation as a step's environment installs it (the requirement and its package index), or None
+    when none is kept or it is not a valid kaos-lib spec. Reads files only."""
+    text = addresses.cached_recommended()
+    if not text:
+        return None
+    try:
+        req = channel.requirement(text, zitadel=True)
+    except ConfigError:
+        return None
+    return KaosLibSpec(str(req), _indexes_for(req, addresses.resolve(context).index_url), RECOMMENDED,
+                       "recommended")
 
 
 def resolve(flag: Optional[str] = None, context: Optional[str] = None, dockerfile_default: Optional[str] = None) -> KaosLibSpec:
@@ -58,15 +83,16 @@ def resolve(flag: Optional[str] = None, context: Optional[str] = None, dockerfil
         return _local(flag)
     found = addresses.resolve(context)
     recommended = addresses.cached_recommended()
-    for text, source in ((flag, "--kaos-lib"), (_context_spec(context), f"the context file {context}"),
-                         (recommended, "the version your platform recommends (kept when you signed in)"),
-                         (dockerfile_default, "the default of ARG KAOS_LIB_PACKAGE in the Dockerfile")):
+    for text, source, kind in ((flag, "--kaos-lib", "--kaos-lib"),
+                               (_context_spec(context), f"the context file {context}", "--context"),
+                               (recommended, RECOMMENDED, "recommended"),
+                               (dockerfile_default, "the default of ARG KAOS_LIB_PACKAGE in the Dockerfile", "dockerfile")):
         if text:
             try:
                 req = channel.requirement(text, zitadel=True)
             except ConfigError as exc:
                 raise KaosLibError(f"{source}: {exc}") from None
-            return KaosLibSpec(str(req), _indexes_for(req, found.index_url), source)
+            return KaosLibSpec(str(req), _indexes_for(req, found.index_url), source, kind)
     if not found.index_url:
         raise KaosLibError(
             f"no kaos-lib to install: none was named (--kaos-lib), the context file has none, your platform has "
@@ -76,4 +102,13 @@ def resolve(flag: Optional[str] = None, context: Optional[str] = None, dockerfil
             "addresses yet; `kaosctl login` keeps them once it does).")
     req = channel.requirement(f"=={__version__}", zitadel=True)
     return KaosLibSpec(str(req), _indexes_for(req, found.index_url),
-                       f"this kaosctl's own version ({__version__}), from the package index named by {found.describe('index_url')}")
+                       f"this kaosctl's own version ({__version__}), from the package index named by {found.describe('index_url')}",
+                       "own-version")
+
+
+def chosen_or_recommended(flag: Optional[str] = None, context: Optional[str] = None) -> Optional[KaosLibSpec]:
+    """The kaos-lib that `--kaos-lib`, the context file or the platform's kept recommendation names, in the order of
+    `resolve`; None when none of them names one. Reads files only; raises as `resolve` does."""
+    if flag or _context_spec(context) or addresses.cached_recommended():
+        return resolve(flag, context)
+    return None
