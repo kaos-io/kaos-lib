@@ -127,6 +127,25 @@ def test_a_kept_folder_deleted_and_made_again_with_the_same_files_is_not_found(t
     assert local.staged_changed("c1", repo="dataset-x") == (folder, "the folder was deleted and made again")
 
 
+def test_a_kept_folder_that_is_gone_while_its_record_stays_is_said_to_be_gone(tmp_path, monkeypatch):
+    folder = _kept(tmp_path, monkeypatch)
+    shutil.rmtree(folder)
+    assert local.staged_marker(folder).is_file()
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, "the folder is gone")
+    assert local.staged_changed("c2", repo="dataset-x") is None
+
+
+@pytest.mark.parametrize("bad", ["../outside.txt", "/etc/hosts"])
+def test_a_record_listing_a_path_outside_its_folder_is_not_read(tmp_path, monkeypatch, bad):
+    folder = _kept(tmp_path, monkeypatch)
+    record = json.loads(local.staged_marker(folder).read_text())
+    record["manifest"][bad] = 1
+    local.staged_marker(folder).write_text(json.dumps(record))
+    assert local.staged_dir("c1", repo="dataset-x") is None
+    assert local.staged_changed("c1", repo="dataset-x") == (folder, "its record could not be read")
+
+
 def test_a_platform_record_is_never_said_to_have_changed(tmp_path, monkeypatch):
     folder = _kept(tmp_path, monkeypatch)
     local.staged_marker(folder).write_text(json.dumps({"repo": "dataset-x", "commit": "c1", "full": True}))

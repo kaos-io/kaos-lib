@@ -61,6 +61,9 @@ def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
     inode, device, file count and bytes all equal, as they were judged then."""
     try:
         st = os.stat(folder)
+    except OSError:
+        return "the folder is gone"
+    try:
         if (record.get("inode"), record.get("device")) != (st.st_ino, st.st_dev):
             return "the folder was deleted and made again"
         manifest = record.get("manifest")
@@ -69,6 +72,8 @@ def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
             same = all(record.get(key) == now[key] for key in ("inode", "device", "files", "bytes"))
             return None if same else "its files changed"
         for path, size in manifest.items():
+            if pathlib.PurePosixPath(path).is_absolute() or ".." in pathlib.PurePosixPath(path).parts:
+                return "its record could not be read"      # a path outside the folder: not one kaos-lib wrote
             try:
                 found = os.lstat(folder / path)
             except OSError:
@@ -78,8 +83,10 @@ def _change(record: dict, folder: pathlib.Path) -> Optional[str]:
             if found.st_size != size:
                 return f"{path} changed size"
         return None
-    except (OSError, TypeError, ValueError):
-        return "the folder is not there"
+    except OSError:
+        return "the folder could not be read"
+    except (TypeError, ValueError):
+        return "its record could not be read"
 
 
 def _stamped(record: dict, folder: pathlib.Path) -> bool:
@@ -171,12 +178,15 @@ def staged_dir(commit: str, required: Optional[str] = None, *, repo: str,
 def staged_changed(commit: str, *, repo: str, owner: Optional[str] = None) -> Optional[tuple]:
     """``(folder, what changed)`` for a folder under ``$KAOS_STAGED_ROOT`` that a local run kept for ``repo`` at
     ``commit`` (its record carries a stamp) and that was changed since: a file it held is missing or has another
-    size, or the folder was made again. None otherwise. Its commit is a hash of the folder made on this machine, so
+    size, the folder was made again, or it is gone while its record is still there. None otherwise. Its commit is a hash of the folder made on this machine, so
     downloading it cannot work: the caller names the step to run again instead."""
     raw = os.environ.get(STAGED_ENV)
     if not raw or not pathlib.Path(raw).is_dir():
         return None
-    for staged in sorted(p for p in pathlib.Path(raw).iterdir() if p.is_dir()):
+    root = pathlib.Path(raw)
+    records = {p.with_name(p.name[:-len(STAGED_MARKER)]) for p in root.glob("*" + STAGED_MARKER)
+               if len(p.name) > len(STAGED_MARKER)}
+    for staged in sorted({p for p in root.iterdir() if p.is_dir()} | records):
         info = staged_info(staged)
         if "inode" not in info or info.get("full") is not True:
             continue

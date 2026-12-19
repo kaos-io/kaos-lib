@@ -3,6 +3,7 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -397,6 +398,20 @@ def test_a_kept_output_of_an_earlier_step_that_changed_stops_the_step_naming_tha
         step.input("embeddings")
     assert str(err.value) == (f"the kept output 'embeddings' of prepare was changed since prepare wrote it ({what}); "
                               "run `kaosctl step run prepare` again.")
+    assert "downloading" not in capsys.readouterr().out
+
+
+def test_a_kept_output_of_an_earlier_step_that_was_deleted_stops_the_step_naming_that_step(monkeypatch, lake,
+                                                                                            tmp_path, capsys):
+    context = lake.context("context-one-upstream")
+    write = context["upstream"]["prepare"]["writes"][0]
+    folder = _kept_here(tmp_path, monkeypatch, "embeddings", write["repo"], write["commit"])
+    begin(monkeypatch, context, _NoLake())
+    shutil.rmtree(folder)                                              # its record beside it is left
+    with pytest.raises(StepError) as err:
+        step.input("embeddings")
+    assert str(err.value) == ("the kept output 'embeddings' of prepare was changed since prepare wrote it (the folder "
+                              "is gone); run `kaosctl step run prepare` again.")
     assert "downloading" not in capsys.readouterr().out
 
 
