@@ -40,6 +40,8 @@ the `/kaos/v1` answers stay scripted, and a test that rewrites the fake's state 
 | `runtime.py` | `context()`, `run_id()`: where the step runs |
 | `lock.py` | the ledger (the data lock at version 2): reads and writes, the wire form and its cost, load, replay, `$KAOS_LIB_LOCK` |
 | `peers.py` | the other projects (`/kaos/v1/peers`) and what they share (`/kaos/v1/shared`) |
+| `rundisk.py` | the run disk: the only reader of `$KAOS_RUN_DISK`, the step's folder on it, modes for the group, removal of stale half downloads, the full-disk message |
+| `handover.py` | leaves a saved output in the cache on the run disk, as a download of its commit would, for the next step |
 | `lakefs.py` | lakeFS REST client |
 | `transfer.py` | mirror plan, upload, download of file trees |
 | `datasets.py` | refs (`[<owner>/]<repo>@<ref>`), resolve, list, versions, release, create, publish via PR, materialize |
