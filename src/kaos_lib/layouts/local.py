@@ -17,6 +17,7 @@ import stat
 import tempfile
 from typing import Optional
 
+from .. import rundisk
 from ..errors import DatasetError, EmptyDataset
 from ..lakefs import LakeFS
 from ..transfer import download_prefixes
@@ -75,18 +76,21 @@ def _change(record: dict, folder: pathlib.Path, strict: bool = False) -> Optiona
     modification time. Files added since (a cache a later step wrote) do not count. A record without one (kaos-lib
     0.5.0rc34 and earlier): inode, device, file count and bytes all equal, as they were judged then. ``strict``: a
     file the record does not list counts too (the overwrite guard of ``fetch``: a folder holding a file of the
-    user's is never deleted)."""
+    user's is never deleted). On the run disk the device does not count: the disk gets another number when it is
+    attached to another machine."""
+    same_folder = ("inode",) if rundisk.on_disk(folder) else ("inode", "device")
     try:
         st = os.stat(folder)
     except OSError:
         return "the folder is gone"
     try:
-        if (record.get("inode"), record.get("device")) != (st.st_ino, st.st_dev):
+        here = {"inode": st.st_ino, "device": st.st_dev}
+        if any(record.get(key) != here[key] for key in same_folder):
             return "the folder was deleted and made again"
         manifest = _listed(record)
         if manifest is None:
             now = stamp(folder)
-            same = all(record.get(key) == now[key] for key in ("inode", "device", "files", "bytes"))
+            same = all(record.get(key) == now[key] for key in (*same_folder, "files", "bytes"))
             return None if same else "its files changed"
         for path, (size, mtime) in manifest.items():
             if pathlib.PurePosixPath(path).is_absolute() or ".." in pathlib.PurePosixPath(path).parts:
@@ -162,6 +166,8 @@ def restamp(directory: pathlib.Path, fetched: bool = False, entry: Optional[path
     copy that is reused (it was checked just before), the files it lists stay as they were recorded: a file added
     since (a cache, a file of the user's) is never taken in, and a listed file is never refreshed, except ``entry``,
     the file the hook itself may have just rewritten (yolo: ``data.yaml`` with ``path:``)."""
+    if entry and pathlib.Path(entry).is_file():          # the hook makes its file with a mode of its own
+        rundisk.open_to_group(entry)
     path = marker_file(directory)
     marker = json.loads(path.read_text())
     manifest = _listed(marker)
@@ -254,13 +260,14 @@ def fetch(client: LakeFS, repo: str, commit: str, prefixes, target: pathlib.Path
     in_cache = cache_root() in target.parents       # ours: a copy cut short by a crash is simply fetched again
     if not in_cache and target.exists() and any(target.iterdir()) and not _marker_belongs(target):
         raise DatasetError(f"{target} is not empty and is not a kaos-lib dataset copy; pick another folder.")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    rundisk.make_dirs(target.parent)
     tmp = pathlib.Path(tempfile.mkdtemp(prefix=target.name + ".part-", dir=target.parent))
     try:
         if download_prefixes(client, repo, commit, prefixes, tmp, strip, keep) == 0 and empty_message:
             raise EmptyDataset(empty_message)
         if finalize:
             finalize(tmp)
+        rundisk.open_to_group(tmp)                       # mkdtemp makes it for this user only
         marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
         if include:
             marker["include"] = list(include)
@@ -268,5 +275,6 @@ def fetch(client: LakeFS, repo: str, commit: str, prefixes, target: pathlib.Path
         shutil.rmtree(target, ignore_errors=True)
         os.replace(tmp, target)  # atomic: a half-downloaded copy is never visible as complete
         marker_file(target).write_text(json.dumps({**marker, **stamp(target)}))
+        rundisk.open_to_group(marker_file(target))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

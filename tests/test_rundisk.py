@@ -1,0 +1,362 @@
+"""A run with a run disk ($KAOS_RUN_DISK): step folders, the shared dataset cache and the full-disk message.
+
+Every folder is under ``tmp_path``: the disk, the cache and what stands for the machine's working folder."""
+import errno
+import json
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+
+import pytest
+
+import kaos_lib
+from kaos_lib import checkpoint, datasets, lock, rundisk, step
+from kaos_lib.errors import RunDiskFull, StepError
+from kaos_lib.layouts import local
+
+FIXTURES = pathlib.Path(__file__).with_name("contract_fixtures")
+FULL = "run disk full: %s (600Gi) has no space left. Start the run again with a larger run disk."
+
+
+@pytest.fixture(autouse=True)
+def one_step_per_test(tmp_path, monkeypatch):
+    monkeypatch.setattr(step, "WORK", str(tmp_path / "work"))
+    monkeypatch.setattr(step, "RESULT_FILE", str(tmp_path / "work" / "output" / "kaos-result.json"))
+    monkeypatch.setattr(sys, "exit", sys.exit)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    yield
+    step.stop()
+
+
+@pytest.fixture
+def disk(tmp_path, monkeypatch):
+    """The gate is on, and the cache is on the disk, as the engine sets it."""
+    folder = tmp_path / "disk"
+    folder.mkdir()
+    monkeypatch.setenv("KAOS_RUN_DISK", str(folder))
+    monkeypatch.setenv("KAOS_RUN_DISK_SIZE", "600Gi")
+    monkeypatch.setenv("KUBECORE_CACHE_DIR", str(folder / "cache"))
+    return folder
+
+
+@pytest.fixture
+def umask():
+    """The usual umask of a container: without the library's own modes a folder is 0755 and a file 0644."""
+    old = os.umask(0o022)
+    yield
+    os.umask(old)
+
+
+@pytest.fixture
+def raw(fake):
+    return fake.add_repo("dataset-raw-images", metadata={"kaos.kind": "dataset"},
+                         files={"a/1.bin": b"one", "b/2.bin": b"two"})
+
+
+def context(name="prepare", commit="1" * 64, produces=("images",)):
+    data = json.loads((FIXTURES / "context-no-upstream.json").read_text())
+    data["step"] = name
+    data["ledger"]["reads"][0]["commit"] = commit
+    data["produces"] = [{"name": p, "type": "artifact", "repo": "outputs-hera-demo"} for p in produces]
+    return data
+
+
+def begin(monkeypatch, client=None, **changes):
+    step.stop()                                       # the next step of the run is another process
+    monkeypatch.setenv(step.ENV, lock.wire(context(**changes)))
+    monkeypatch.setattr(step, "_connect", lambda: client)
+    return step.start()
+
+
+def mode(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+def opened(root):
+    """Every folder and file at and below ``root`` has the modes of the run disk. The kernel drops the set-group-id
+    bit when the folder's group is not one of the user's, so only the other bits are compared here."""
+    found = [root, *root.rglob("*")]
+    return all(mode(p) & 0o777 == (0o775 if p.is_dir() else 0o664) for p in found)
+
+
+# ----------------------------------------------------------------------------------------------------- the gate
+@pytest.mark.parametrize("value", [None, "", "missing"])
+def test_without_a_run_disk_the_step_folders_are_where_they_were(tmp_path, monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv("KAOS_RUN_DISK", value and str(tmp_path / value))
+    assert rundisk.run_disk() is None and rundisk.step_root("prepare") is None
+    assert not rundisk.on_disk(tmp_path)
+    begin(monkeypatch)
+    assert step.output("images") == tmp_path / "work" / "kaos" / "outputs" / "images"
+    assert step.workdir() == tmp_path / "work" / "kaos" / "scratch"
+    assert not (tmp_path / "missing").exists()
+
+
+def test_a_file_is_not_a_run_disk(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "file"))
+    assert rundisk.run_disk() is None
+
+
+def test_the_size_is_empty_when_it_is_not_known(disk, monkeypatch):
+    assert rundisk.size_label() == "600Gi"
+    monkeypatch.delenv("KAOS_RUN_DISK_SIZE")
+    assert rundisk.size_label() == ""
+
+
+def test_on_disk_is_decided_by_where_the_path_really_is(disk, tmp_path):
+    assert rundisk.on_disk(disk) and rundisk.on_disk(disk / "cache" / "not-there-yet")
+    assert not rundisk.on_disk(tmp_path / "disk-2") and not rundisk.on_disk(disk / ".." / "work")
+    (tmp_path / "away").mkdir()
+    (disk / "link").symlink_to(tmp_path / "away")
+    assert not rundisk.on_disk(disk / "link" / "x")
+
+
+# ------------------------------------------------------------------------------------------------- step folders
+def test_the_step_folders_are_on_the_disk_under_the_steps_name(disk, monkeypatch, tmp_path, umask):
+    begin(monkeypatch)
+    assert step.output("images") == disk / "steps" / "prepare" / "outputs" / "images"
+    assert step.workdir() == disk / "steps" / "prepare" / "scratch"
+    assert opened(disk / "steps")
+    assert not (tmp_path / "work").exists()
+
+
+def test_two_steps_do_not_share_an_output_folder_and_neither_empties_the_others(disk, monkeypatch):
+    begin(monkeypatch, name="a")
+    first = step.output("images")
+    (first / "1.bin").write_bytes(b"one")
+    begin(monkeypatch, name="b")
+    second = step.output("images")
+    step.workdir()
+    assert first != second and not list(second.iterdir())
+    assert (first / "1.bin").read_bytes() == b"one"
+
+
+def test_a_second_attempt_of_a_step_starts_with_an_empty_folder(disk, monkeypatch):
+    begin(monkeypatch)
+    (step.output("images") / "old.bin").write_bytes(b"old")
+    begin(monkeypatch)
+    assert not list(step.output("images").iterdir())
+
+
+def test_a_writable_input_is_copied_to_the_steps_folder_on_the_disk(disk, monkeypatch, fake, raw, umask):
+    begin(monkeypatch, fake.client(), commit=raw)
+    copy = step.input("raw", writable=True)
+    assert copy == disk / "steps" / "prepare" / "inputs" / "raw"
+    (copy / "a" / "1.bin").write_bytes(b"changed")
+    assert (step.input("raw") / "a" / "1.bin").read_bytes() == b"one"
+    assert opened(disk / "steps")
+
+
+def test_a_local_run_keeps_its_own_work_folder(disk, monkeypatch, tmp_path):
+    monkeypatch.setenv(step.LOCAL_WORK_ENV, str(tmp_path / "local"))
+    begin(monkeypatch)
+    assert step.output("images") == tmp_path / "local" / "kaos" / "outputs" / "images"
+    assert step.workdir() == tmp_path / "local" / "kaos" / "scratch"
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "../other", "a/b"])
+def test_a_step_name_that_is_not_one_folder_is_refused(disk, name):
+    with pytest.raises(StepError, match="is not a folder name"):
+        rundisk.step_root(name)
+
+
+def test_a_step_folder_that_is_a_link_is_refused_and_nothing_is_emptied(disk, monkeypatch):
+    kept = disk / "steps" / "a" / "outputs" / "images"
+    kept.mkdir(parents=True)
+    (kept / "1.bin").write_bytes(b"one")
+    (disk / "steps" / "b").symlink_to(disk / "steps" / "a")
+    begin(monkeypatch, name="b")
+    with pytest.raises(StepError, match="is a link"):
+        step.output("images")
+    assert (kept / "1.bin").read_bytes() == b"one"
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_the_result_file_and_the_output_dir_do_not_move(tmp_path, monkeypatch, gate):
+    out = tmp_path / "machine-output"
+    monkeypatch.setenv("KAOS_OUTPUT_DIR", str(out))
+    if gate:
+        (tmp_path / "disk").mkdir()
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    begin(monkeypatch, produces=())
+    assert checkpoint.output_dir() == out
+    step.result()
+    assert (tmp_path / "work" / "output" / "kaos-result.json").is_file()
+
+
+# ---------------------------------------------------------------------------------------------------- the cache
+def another_device(folder):
+    marker = local.marker_file(folder)
+    record = json.loads(marker.read_text())
+    marker.write_text(json.dumps({**record, "device": record["device"] + 1}))
+
+
+@pytest.mark.parametrize("listed", [True, False])      # False: a record without the list of files (an old kaos-lib)
+def test_a_cached_copy_is_found_when_the_disk_has_another_device_number(disk, fake, raw, listed):
+    ref = datasets.DatasetRef("dataset-raw-images", "latest")
+    folder = datasets.materialize(ref, layout="raw", client=fake.client())
+    another_device(folder)
+    if not listed:
+        record = json.loads(local.marker_file(folder).read_text())
+        del record["manifest"]
+        local.marker_file(folder).write_text(json.dumps(record))
+    assert local.marker_matches(folder, "dataset-raw-images", raw)
+    (folder / "a" / "1.bin").write_bytes(b"longer than it was")          # sizes and times still count
+    assert not local.marker_matches(folder, "dataset-raw-images", raw)
+
+
+def test_another_inode_is_another_folder_on_the_disk_too(disk, fake, raw):
+    folder = datasets.materialize(datasets.DatasetRef("dataset-raw-images", "latest"), layout="raw",
+                                  client=fake.client())
+    record = json.loads(local.marker_file(folder).read_text())
+    local.marker_file(folder).write_text(json.dumps({**record, "inode": record["inode"] + 1}))
+    assert not local.marker_matches(folder, "dataset-raw-images", raw)
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_outside_the_disk_another_device_number_is_another_folder(tmp_path, monkeypatch, fake, raw, gate):
+    if gate:
+        (tmp_path / "disk").mkdir()
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    folder = datasets.materialize(datasets.DatasetRef("dataset-raw-images", "latest"), layout="raw",
+                                  client=fake.client())
+    assert local.marker_matches(folder, "dataset-raw-images", raw)
+    another_device(folder)
+    assert not local.marker_matches(folder, "dataset-raw-images", raw)
+
+
+def test_a_copy_on_the_disk_is_open_to_the_group_with_its_marker_and_its_parents(disk, fake, raw, umask):
+    datasets.materialize(datasets.DatasetRef("dataset-raw-images", "latest"), layout="raw", client=fake.client())
+    assert (disk / "cache" / "dataset-raw-images" / raw / "a" / "1.bin").is_file()
+    assert opened(disk / "cache")
+
+
+def test_the_file_a_layout_writes_into_the_copy_is_open_to_the_group_too(disk, fake, dataset_dir, umask):
+    files = {p.relative_to(dataset_dir).as_posix(): p.read_bytes() for p in dataset_dir.rglob("*") if p.is_file()}
+    fake.add_repo("dataset-y", metadata={"kaos.kind": "dataset", "kaos.template": "yolo"}, files=files)
+    ref = datasets.DatasetRef("dataset-y", "latest")
+    entry = datasets.materialize(ref, layout="yolo", client=fake.client())
+    assert entry.name == "data.yaml" and opened(disk / "cache")
+    entry.write_text("path: elsewhere\n")                                 # the hook writes it again on a reused copy
+    local.restamp(entry.parent, entry=entry)
+    datasets.materialize(ref, layout="yolo", client=fake.client())
+    assert opened(disk / "cache")
+
+
+def test_a_reused_copy_is_not_opened_again(disk, fake, raw, monkeypatch):
+    """The copy may belong to another user, who alone may change a mode: a step that reuses it changes none."""
+    ref = datasets.DatasetRef("dataset-raw-images", "latest")
+    folder = datasets.materialize(ref, layout="raw", client=fake.client())
+    (folder / "added.cache").write_bytes(b"x")
+    (folder / "added.cache").chmod(0o600)
+    monkeypatch.setattr(os, "chmod", lambda *a, **k: pytest.fail("changed a mode"))
+    assert datasets.materialize(ref, layout="raw", client=fake.client()) == folder
+
+
+def test_outside_the_disk_the_modes_are_what_they_were(tmp_path, monkeypatch, fake, raw, umask):
+    folder = datasets.materialize(datasets.DatasetRef("dataset-raw-images", "latest"), layout="raw",
+                                  client=fake.client())
+    assert mode(folder) == 0o700 and mode(folder / "a") == 0o755 and mode(folder / "a" / "1.bin") == 0o644
+    assert mode(folder.parent) == 0o755 and mode(local.marker_file(folder)) == 0o644
+
+
+def test_opening_a_tree_leaves_what_a_link_points_to(disk, tmp_path):
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"x")
+    outside.chmod(0o600)
+    tree = disk / "tree"
+    tree.mkdir()
+    (tree / "link").symlink_to(outside)
+    rundisk.open_to_group(tree)
+    rundisk.open_to_group(outside)                                        # not on the disk: left as it is
+    assert mode(outside) == 0o600 and mode(tree) & 0o777 == 0o775
+
+
+# ---------------------------------------------------------------------------------------------------- the sweep
+def half_written(cache):
+    """The two depths a download can be cut at: a dataset of the project, and one another project shares."""
+    parts = [cache / "dataset-raw-images" / "c1.part-abc", cache / "team" / "dataset-x" / "c2.part-def"]
+    for part in parts:
+        part.mkdir(parents=True)
+        (part / "1.bin").write_bytes(b"half")
+    return parts
+
+
+def test_a_half_written_copy_is_removed_when_a_step_starts_and_a_finished_one_stays(disk, monkeypatch, fake, raw):
+    folder = datasets.materialize(datasets.DatasetRef("dataset-raw-images", "latest"), layout="raw",
+                                  client=fake.client())
+    own = folder / "mine.part-1"                                          # a folder inside a finished copy
+    own.mkdir()
+    parts = half_written(disk / "cache")
+    begin(monkeypatch, fake.client())
+    assert not any(p.exists() for p in parts)
+    assert own.is_dir() and local.marker_matches(folder, "dataset-raw-images", raw)
+
+
+def test_the_sweep_does_not_follow_a_link(disk, tmp_path, monkeypatch):
+    part = tmp_path / "away" / "c1.part-abc"
+    part.mkdir(parents=True)
+    (disk / "cache").mkdir()
+    (disk / "cache" / "repo").symlink_to(tmp_path / "away")
+    begin(monkeypatch)
+    assert part.is_dir()
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_a_cache_that_is_not_on_a_run_disk_is_never_swept(tmp_path, monkeypatch, gate):
+    if gate:                                   # another process of this machine may be downloading into it
+        (tmp_path / "disk").mkdir()
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    parts = half_written(tmp_path / "cache")
+    begin(monkeypatch)
+    assert all((p / "1.bin").is_file() for p in parts)
+
+
+# ----------------------------------------------------------------------------------------------- the disk is full
+def test_no_space_left_is_the_full_disk_error_only_with_a_run_disk(disk, monkeypatch):
+    exc = OSError(errno.ENOSPC, "No space left on device")
+    found = rundisk.full_disk_error(exc)
+    assert isinstance(found, RunDiskFull) and isinstance(found, StepError) and str(found) == FULL % disk
+    assert rundisk.full_disk_error(OSError(errno.EACCES, "Permission denied")) is None
+    monkeypatch.delenv("KAOS_RUN_DISK_SIZE")
+    assert str(rundisk.full_disk_error(exc)) == (f"run disk full: {disk} has no space left. Start the run again with a "
+                                                 "larger run disk.")
+    monkeypatch.delenv("KAOS_RUN_DISK")
+    assert rundisk.full_disk_error(exc) is None
+
+
+def test_no_space_left_while_a_tree_is_copied_is_the_full_disk_error_too(disk, tmp_path):
+    def copy(src, dst):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    (tmp_path / "tree").mkdir()
+    (tmp_path / "tree" / "1.bin").write_bytes(b"one")
+    with pytest.raises(shutil.Error) as failed:                   # what copying a writable input raises: no errno
+        shutil.copytree(tmp_path / "tree", tmp_path / "copy", copy_function=copy)
+    assert str(rundisk.full_disk_error(failed.value)) == FULL % disk
+    assert rundisk.full_disk_error(shutil.Error([("a", "b", "[Errno 13] Permission denied")])) is None
+
+
+def run_full(tmp_path):
+    """A step in its own process whose write finds no space: exit code and stderr."""
+    script = tmp_path / "entry.py"
+    script.write_text("import errno\nfrom kaos_lib import step\nstep.WORK = %r\nstep.RESULT_FILE = %r\nstep.start()\n"
+                      "raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                      % (str(tmp_path / "work"), str(tmp_path / "work" / "output" / "kaos-result.json")))
+    env = {**os.environ, "PYTHONPATH": str(pathlib.Path(kaos_lib.__file__).parent.parent),
+           step.ENV: lock.wire(context())}
+    done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120)
+    return done.returncode, done.stderr
+
+
+def test_a_full_run_disk_ends_the_step_with_one_line(disk, tmp_path):
+    assert run_full(tmp_path) == (1, "ERROR: " + FULL % disk + "\n")
+
+
+def test_without_a_run_disk_a_full_disk_is_the_error_it_was(tmp_path):
+    code, err = run_full(tmp_path)
+    assert code == 1 and "Traceback" in err and "No space left on device" in err and "run disk" not in err

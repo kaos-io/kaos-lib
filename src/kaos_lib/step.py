@@ -34,7 +34,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import lock, record, runtime, trackertoken, writer
+from . import lock, record, rundisk, runtime, trackertoken, writer
 from .errors import AuthError, EmptyDataset, KaosLibError, LockError, NotFoundError, PermissionDenied, StepError
 from .layouts import local
 
@@ -62,6 +62,13 @@ def _work(path: str) -> pathlib.Path:
     """``path`` (under the working folder), or its place on this machine in a local run."""
     here = os.environ.get(LOCAL_WORK_ENV)
     return pathlib.Path(here + path[len(WORK):]) if here and path.startswith(WORK) else pathlib.Path(path)
+
+
+def _own_folder(step: Step) -> pathlib.Path:
+    """Where the step's outputs, scratch and writable inputs live: its own folder on the run disk when the run has one,
+    else ``kaos`` in the working folder. A local run always has its own working folder."""
+    root = None if os.environ.get(LOCAL_WORK_ENV) else rundisk.step_root(step.step)
+    return root or _work(WORK) / "kaos"
 
 
 @dataclass(frozen=True)
@@ -361,6 +368,7 @@ def start(environ=None) -> Step:
     for read in step.ledger.reads:  # every declared input is part of what the step read, opened or not
         lock.current().record(read.repo, read.ref, read.commit, read.owner, read.name)
     _running = _Running(step)
+    rundisk.sweep_parts(local.cache_root())
     trackertoken.watch()
     _watch_exit(_running)
     return step
@@ -415,8 +423,9 @@ def input(name: str, optional: bool = False, writable: bool = False,  # noqa: A0
     run = _need()
     key = name if item is None else f"{name}.{item}"
     if key not in run.copies:      # a real copy: a tool may rewrite a file, so no link may reach the staged one
-        run.copies[key] = _fresh(_work(WORK) / "kaos" / "inputs" / key, f"input '{name}'")
+        run.copies[key] = _fresh(_own_folder(run.step) / "inputs" / key, f"input '{name}'")
         shutil.copytree(found, run.copies[key], symlinks=True, dirs_exist_ok=True)
+        rundisk.open_to_group(run.copies[key])
     return run.copies[key]
 
 
@@ -607,7 +616,7 @@ def output(name: str) -> pathlib.Path:
     run = _need()
     _produce(run, name)
     if name not in run.outputs:
-        run.outputs[name] = _fresh(_work(WORK) / "kaos" / "outputs" / name, f"output '{name}'")
+        run.outputs[name] = _fresh(_own_folder(run.step) / "outputs" / name, f"output '{name}'")
     return run.outputs[name]
 
 
@@ -616,7 +625,7 @@ def _fresh(folder: pathlib.Path, what: str) -> pathlib.Path:
     if folder.is_symlink():
         _fail(f"{what}: {folder} is a link, and the folder must be a real folder. Nothing was changed.")
     shutil.rmtree(folder, ignore_errors=True)
-    folder.mkdir(parents=True)
+    rundisk.make_dirs(folder, exist_ok=False)
     return folder
 
 
@@ -625,7 +634,7 @@ def workdir() -> pathlib.Path:
     Empty at each attempt, never uploaded."""
     run = _need()
     if run.scratch is None:
-        run.scratch = _fresh(_work(WORK) / "kaos" / "scratch", "the work folder")
+        run.scratch = _fresh(_own_folder(run.step) / "scratch", "the work folder")
     return run.scratch
 
 
@@ -898,7 +907,10 @@ def _watch_exit(run: _Running) -> None:
 
     def hook(kind, exc, trace):
         run.raised = True
-        if isinstance(exc, KaosLibError):    # its message says what happened and what to do: one line, no traceback
+        full = rundisk.full_disk_error(exc)
+        if full:                             # where the step was writing does not matter: the disk is too small
+            print(f"ERROR: {full}", file=sys.stderr, flush=True)
+        elif isinstance(exc, KaosLibError):    # its message says what happened and what to do: one line, no traceback
             print(f"ERROR: {exc}{_where(trace)}", file=sys.stderr, flush=True)
         else:
             real_hook(kind, exc, trace)
