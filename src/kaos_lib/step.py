@@ -34,7 +34,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import lock, record, rundisk, runtime, trackertoken, writer
+from . import handover, lock, record, rundisk, runtime, trackertoken, writer
 from .errors import AuthError, EmptyDataset, KaosLibError, LockError, NotFoundError, PermissionDenied, StepError
 from .layouts import local
 
@@ -732,6 +732,7 @@ def _save(run: _Running) -> list:
             commit = s.commit if produce.type == "dataset" else writer.promote(s)
             writer.report(s, commit)
             writes.append(lock.Write(produce.name, produce.type, produce.repo, commit))
+            handover.record(s, produce, commit)
     except PermissionDenied as exc:
         _fail(f"this app may not write {repo}: only what the step declares in produces=[...] in pipeline.py can "
               f"be written. ({exc})")

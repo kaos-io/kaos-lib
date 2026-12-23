@@ -150,6 +150,16 @@ def marker_matches(directory: pathlib.Path, repo: str, commit: str, prefix: Opti
     return same and (required is None or (directory / required).is_file())
 
 
+def write_marker(directory: pathlib.Path, repo: str, commit: str, prefix: Optional[str] = None,
+                 owner: Optional[str] = None, include: Optional[list] = None) -> None:
+    """Say that ``directory`` is a finished copy of (owner, repo, commit, prefix, include): the last thing written."""
+    marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
+    if include:
+        marker["include"] = list(include)
+    marker_file(directory).write_text(json.dumps({**marker, **stamp(directory)}))
+    rundisk.open_to_group(marker_file(directory))
+
+
 def _marker_belongs(directory: pathlib.Path) -> bool:
     """Whether the sibling marker is there and was written for the folder that is there now, holding exactly the files
     it lists: the guard before a copy is replaced, so a file the user added is never deleted."""
@@ -269,14 +279,10 @@ def fetch(client: LakeFS, repo: str, commit: str, prefixes, target: pathlib.Path
         if finalize:
             finalize(tmp)
         rundisk.open_to_group(tmp)                       # now with its files
-        marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
-        if include:
-            marker["include"] = list(include)
         marker_file(target).unlink(missing_ok=True)      # no marker: not complete, until the folder is in place
         shutil.rmtree(target, ignore_errors=True)
         os.replace(tmp, target)  # atomic: a half-downloaded copy is never visible as complete
-        marker_file(target).write_text(json.dumps({**marker, **stamp(target)}))
-        rundisk.open_to_group(marker_file(target))
+        write_marker(target, repo, commit, prefix, owner, include)
     except OSError as exc:
         rundisk.name_no_space(exc, tmp)                  # before the half copy goes and the disk has space again
         raise
