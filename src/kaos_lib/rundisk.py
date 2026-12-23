@@ -131,7 +131,9 @@ def _no_space_for(exc: BaseException) -> Optional[list]:
     another error."""
     if isinstance(exc, shutil.Error):    # copytree gathers its files' failures as (from, to, text), with no errno
         failed = exc.args[0] if exc.args and isinstance(exc.args[0], list) else []
-        return [to for _, to, why in failed if f"[Errno {errno.ENOSPC}]" in str(why)] or None
+        told = [f for f in failed if isinstance(f, (tuple, list)) and len(f) == 3]    # anyone may raise it, with anything
+        return [os.fsdecode(to) for _, to, why in told
+                if f"[Errno {errno.ENOSPC}]" in str(why) and isinstance(to, (str, bytes, os.PathLike))] or None
     if not isinstance(exc, OSError) or exc.errno != errno.ENOSPC:
         return None
     name = exc.filename if exc.filename2 is None else exc.filename2        # of a copy: from, to
@@ -141,19 +143,21 @@ def _no_space_for(exc: BaseException) -> Optional[list]:
 def name_no_space(exc: OSError, path: pathlib.Path) -> None:
     """Say in a "no space left" error that names no file (a failed write) that it was ``path``, on the run disk. For code
     that removes what it wrote before the error is judged: the space left then no longer tells."""
-    if _no_space_for(exc) == [] and on_disk(path):
+    if on_disk(path) and _no_space_for(exc) == []:
         exc.filename = str(path)
 
 
 def full_disk_error(exc: BaseException) -> Optional[RunDiskFull]:
     """The one message for "no space left" on the run disk; None for any other error, without a run disk, and when
-    another disk is the full one. An error that names no file counts when the run disk has almost nothing left."""
-    disk, paths = run_disk(), _no_space_for(exc)
-    if disk is None or paths is None:
+    another disk is the full one. An error that names no file counts when the run disk has almost nothing left.
+    The step's exception hook calls it: without a run disk it does not look at the error, and it never raises."""
+    disk = run_disk()
+    paths = None if disk is None else _no_space_for(exc)
+    if paths is None:
         return None
     try:
         full = any(on_disk(p) for p in paths) if paths else shutil.disk_usage(disk).free < FULL_BELOW
-    except OSError:
+    except (OSError, ValueError, RuntimeError):              # also a path that cannot be one, or a loop of links
         return None
     if not full:
         return None

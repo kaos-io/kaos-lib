@@ -466,6 +466,31 @@ def test_without_a_path_the_space_left_on_the_run_disk_decides(disk, free):
     assert rundisk.full_disk_error(OSError(errno.ENOSPC, "No space left on device", 7)) is not None   # an open file's number
 
 
+ODD = [[("a", "b")], ["ab", None, 7], [("a", 7, "[Errno 28] x")], [("a", "b\0", "[Errno 28] x")]]
+
+
+def test_with_the_run_disk_off_an_uncaught_error_reaches_pythons_own_hook(monkeypatch):
+    """The errors of a copy are looked into on a run disk only; one of another shape is Python's to report."""
+    seen, exc = [], shutil.Error([("a", "b")])
+    monkeypatch.setattr(sys, "excepthook", lambda *args: seen.append(args))
+    monkeypatch.setattr(rundisk, "_no_space_for", lambda exc: pytest.fail("looked into with the run disk off"))
+    begin(monkeypatch)
+    sys.excepthook(shutil.Error, exc, None)
+    assert seen == [(shutil.Error, exc, None)]
+    rundisk.name_no_space(exc, pathlib.Path("x"))
+
+
+@pytest.mark.parametrize("entries", ODD, ids=["two parts", "no parts", "a number for a path", "a path that cannot be"])
+def test_a_copy_error_of_another_shape_is_not_the_full_disk_error(disk, free, entries):
+    free(0)
+    assert rundisk.full_disk_error(shutil.Error(entries)) is None
+
+
+def test_an_odd_entry_does_not_hide_the_one_that_says_the_disk_is_full(disk, free):
+    told = ("a", str(disk / "b"), "[Errno 28] No space left on device")
+    assert str(rundisk.full_disk_error(shutil.Error([("a", "b"), told]))) == FULL % disk
+
+
 def test_no_space_left_while_a_tree_is_copied_is_judged_by_where_it_was_copied_to(disk, tmp_path, free):
     def copy(src, dst):
         raise no_space()
