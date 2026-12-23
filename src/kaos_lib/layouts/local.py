@@ -17,6 +17,7 @@ import stat
 import tempfile
 from typing import Optional
 
+from .. import rundisk
 from ..errors import DatasetError, EmptyDataset
 from ..lakefs import LakeFS
 from ..transfer import download_prefixes
@@ -75,18 +76,21 @@ def _change(record: dict, folder: pathlib.Path, strict: bool = False) -> Optiona
     modification time. Files added since (a cache a later step wrote) do not count. A record without one (kaos-lib
     0.5.0rc34 and earlier): inode, device, file count and bytes all equal, as they were judged then. ``strict``: a
     file the record does not list counts too (the overwrite guard of ``fetch``: a folder holding a file of the
-    user's is never deleted)."""
+    user's is never deleted). On the run disk the device does not count: the disk gets another number when it is
+    attached to another machine."""
+    same_folder = ("inode",) if rundisk.on_disk(folder) else ("inode", "device")
     try:
         st = os.stat(folder)
     except OSError:
         return "the folder is gone"
     try:
-        if (record.get("inode"), record.get("device")) != (st.st_ino, st.st_dev):
+        here = {"inode": st.st_ino, "device": st.st_dev}
+        if any(record.get(key) != here[key] for key in same_folder):
             return "the folder was deleted and made again"
         manifest = _listed(record)
         if manifest is None:
             now = stamp(folder)
-            same = all(record.get(key) == now[key] for key in ("inode", "device", "files", "bytes"))
+            same = all(record.get(key) == now[key] for key in (*same_folder, "files", "bytes"))
             return None if same else "its files changed"
         for path, (size, mtime) in manifest.items():
             if pathlib.PurePosixPath(path).is_absolute() or ".." in pathlib.PurePosixPath(path).parts:
@@ -146,6 +150,17 @@ def marker_matches(directory: pathlib.Path, repo: str, commit: str, prefix: Opti
     return same and (required is None or (directory / required).is_file())
 
 
+def write_marker(directory: pathlib.Path, repo: str, commit: str, prefix: Optional[str] = None,
+                 owner: Optional[str] = None, include: Optional[list] = None, stamped: Optional[dict] = None) -> None:
+    """Say that ``directory`` is a finished copy of (owner, repo, commit, prefix, include): the last thing written.
+    ``stamped`` is the ``stamp`` of the folder when the caller took and checked it (default: taken now)."""
+    marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
+    if include:
+        marker["include"] = list(include)
+    marker_file(directory).write_text(json.dumps({**marker, **(stamped or stamp(directory))}))
+    rundisk.open_to_group(marker_file(directory))
+
+
 def _marker_belongs(directory: pathlib.Path) -> bool:
     """Whether the sibling marker is there and was written for the folder that is there now, holding exactly the files
     it lists: the guard before a copy is replaced, so a file the user added is never deleted."""
@@ -162,6 +177,8 @@ def restamp(directory: pathlib.Path, fetched: bool = False, entry: Optional[path
     copy that is reused (it was checked just before), the files it lists stay as they were recorded: a file added
     since (a cache, a file of the user's) is never taken in, and a listed file is never refreshed, except ``entry``,
     the file the hook itself may have just rewritten (yolo: ``data.yaml`` with ``path:``)."""
+    if entry and pathlib.Path(entry).is_file():          # the hook makes its file with a mode of its own
+        rundisk.open_to_group(entry)
     path = marker_file(directory)
     marker = json.loads(path.read_text())
     manifest = _listed(marker)
@@ -254,19 +271,21 @@ def fetch(client: LakeFS, repo: str, commit: str, prefixes, target: pathlib.Path
     in_cache = cache_root() in target.parents       # ours: a copy cut short by a crash is simply fetched again
     if not in_cache and target.exists() and any(target.iterdir()) and not _marker_belongs(target):
         raise DatasetError(f"{target} is not empty and is not a kaos-lib dataset copy; pick another folder.")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    rundisk.make_dirs(target.parent)
     tmp = pathlib.Path(tempfile.mkdtemp(prefix=target.name + ".part-", dir=target.parent))
     try:
+        rundisk.open_to_group(tmp)       # mkdtemp makes it for this user only; a later step may have to remove it
         if download_prefixes(client, repo, commit, prefixes, tmp, strip, keep) == 0 and empty_message:
             raise EmptyDataset(empty_message)
         if finalize:
             finalize(tmp)
-        marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
-        if include:
-            marker["include"] = list(include)
+        rundisk.open_to_group(tmp)                       # now with its files
         marker_file(target).unlink(missing_ok=True)      # no marker: not complete, until the folder is in place
         shutil.rmtree(target, ignore_errors=True)
         os.replace(tmp, target)  # atomic: a half-downloaded copy is never visible as complete
-        marker_file(target).write_text(json.dumps({**marker, **stamp(target)}))
+        write_marker(target, repo, commit, prefix, owner, include)
+    except OSError as exc:
+        rundisk.name_no_space(exc, tmp)                  # before the half copy goes and the disk has space again
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

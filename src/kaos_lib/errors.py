@@ -54,5 +54,9 @@ class StepError(KaosLibError):
     """A pipeline step cannot start, read an input, or hand its result on (``kaos_lib.step``)."""
 
 
+class RunDiskFull(StepError):
+    """The run disk has no space left (``kaos_lib.rundisk``)."""
+
+
 class LockError(KaosLibError):
     """A ledger (``kaos_lib.lock``) is malformed, missing from its MLflow run, or cannot be written."""

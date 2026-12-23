@@ -10,6 +10,18 @@ PRD novelcore/kaos#1911 F-02: one step contract. **Breaking: no app is moved; ev
 template.** Nothing in kaos-lib converts an old app.
 
 ### Added
+- A run disk shared by the cloud steps of a run (PRD novelcore/kaos#3183 F-10). It is active only when `KAOS_RUN_DISK`, which the
+  platform sets, names a folder that exists; otherwise nothing changes. A step image must be built again with this release to
+  get it.
+  - The step's work folders (outputs, scratch, writable inputs) are in `<disk>/steps/<step>`. `KAOS_LOCAL_WORK` wins when it is set.
+    The result file stays where it was.
+  - An output that `step.result()` saved is left on the disk, and the next step takes it without a download. When that
+    is not possible, the step prints one warning and still succeeds, and the next step downloads as before.
+  - The folder `step.input(name)` returns is read-only, as it always was. On the run disk its files can be hard links to the
+    files of the step that made them, so a change in one is a change in both. Use `writable=True` to change files.
+  - A step that starts removes half-finished downloads in which nothing changed for 10 minutes.
+  - A full run disk ends the step with one line: `run disk full: <disk> (<size>) has no space left. Start the run again with a
+    larger run disk.` (`kaos_lib.errors.RunDiskFull`). The size comes from `KAOS_RUN_DISK_SIZE` and is left out when that is not set.
 - `kaosctl step run <step>` composes the settings from `config/` on every run, with the pipeline engine your platform publishes (PRD novelcore/kaos#2649, novelcore/kaos#3141). You write no `params.yaml`. The engine is chosen in this order: `--engine-wheel`, `$KAOS_ENGINE_WHEEL`, `--context` (the ConfigMap form is accepted too; a file with no engine block is passed over), the platform you signed in to with `kaosctl login`, the engine packaged with kaosctl. kaosctl prints `settings composed from config/ with engine <version> (<source>)`. `--set key=value` changes a value; `--params-file` always wins and nothing is composed or checked; a `params.yaml` in the app folder is not used on its own (a NOTE says so). A `???` in a section the step reads stops the run before any environment is built and names `--set`. A platform's engine is used only after `kaosctl login` to that platform. When the platform cannot be reached (3 seconds), or with `--offline`, the engine kept for that platform is used, with a NOTE and its date; an answer under 10 minutes old is reused. A platform that publishes no engine yet stops the run: give `--engine-wheel` or `$KAOS_ENGINE_WHEEL` (the value comes from your platform team), or `--params-file`. An engine newer than your kaosctl says `run kaosctl upgrade`. `kaosctl render` takes the same engine order and `--offline`.
 - `kaosctl params [path] [--set KEY=VALUE] [--output FILE] [--force] [--offline]` writes the composed settings to a file (`params.yaml` by default), to read or edit and use with `--params-file`. It does not overwrite a file without `--force`.
 - `kaosctl step run` prints the version notice first (a warning; the step still runs). Every upgrade hint now says `kaosctl upgrade`.

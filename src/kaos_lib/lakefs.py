@@ -19,7 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from . import credentials
+from . import credentials, rundisk
 from .config import resolve_endpoint
 from .errors import AuthError, KaosLibError, LakeFSError, NotFoundError, PermissionDenied
 
@@ -379,7 +379,7 @@ class LakeFS:
         """Stream one object at ``ref`` (a commit id pins it) to ``dest``."""
         resp = self._call("GET", f"/repositories/{_q(repo)}/refs/{_q(ref)}/objects",
                           params={"path": path}, stream=True, what=f"download {path}")
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        rundisk.make_dirs(dest.parent)
         with dest.open("wb") as fh:
             for chunk in resp.iter_content(1 << 20):
                 fh.write(chunk)
