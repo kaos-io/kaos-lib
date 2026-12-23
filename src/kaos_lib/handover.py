@@ -54,20 +54,28 @@ def _include(sealed: Sealed) -> Optional[list]:
 def _copy(sealed: Sealed, commit: str, prefix: Optional[str], include: Optional[list], target: pathlib.Path) -> None:
     if target.exists():                      # a step may be reading it, or it holds files of the user's
         raise StepError(f"{target} is there and is not a finished copy")
-    paths = [p for p in sealed.files if include is None or any(rules.matches(g, p) for g in include)]
-    if not paths:
+    sizes = {path[len(sealed.prefix):]: size for path, (size, _) in sealed.files.items()
+             if include is None or any(rules.matches(g, path) for g in include)}
+    if not sizes:
         raise StepError("it holds no file that its layout downloads")
     rundisk.make_dirs(target.parent)
     part = pathlib.Path(tempfile.mkdtemp(prefix=target.name + ".part-", dir=target.parent))
     try:
         rundisk.open_to_group(part)          # as in `local.fetch`: a later step may have to remove it
-        for path in paths:
-            rel = path[len(sealed.prefix):]
-            _link(sealed.folder / rel, part / rel, sealed.files[path][0])
+        for rel in sizes:
+            _link(sealed.folder / rel, part / rel)
         rundisk.open_to_group(part)
-        os.replace(part, target)
+        # A process of the step may still write to a file that is linked. The stamp is taken once, compared with what
+        # was uploaded and written as it is: a file that changes later no longer agrees with the marker.
+        stamp = local.stamp(part)
+        held = {rel: size for rel, (size, _) in stamp["manifest"].items()}
+        if held != sizes:
+            changed = sorted(rel for rel in held.keys() | sizes.keys() if held.get(rel) != sizes.get(rel))
+            raise StepError(f"{changed[0]} changed after it was uploaded")
+        local.marker_file(target).unlink(missing_ok=True)     # an old one never describes the new folder
+        os.replace(part, target)                              # the folder keeps its inode, so the stamp stays true
         try:
-            local.write_marker(target, sealed.repo, commit, prefix, include=include)
+            local.write_marker(target, sealed.repo, commit, prefix, include=include, stamped=stamp)
         except BaseException:
             local.marker_file(target).unlink(missing_ok=True)
             shutil.rmtree(target, ignore_errors=True)
@@ -76,9 +84,8 @@ def _copy(sealed: Sealed, commit: str, prefix: Optional[str], include: Optional[
         shutil.rmtree(part, ignore_errors=True)
 
 
-def _link(source: pathlib.Path, dest: pathlib.Path, size: int) -> None:
-    """``dest`` as another name of the file ``source``, or a copy where the system refuses the link; it must have the
-    ``size`` that was uploaded."""
+def _link(source: pathlib.Path, dest: pathlib.Path) -> None:
+    """``dest`` as another name of the file ``source``, or a copy where the system refuses the link."""
     rundisk.make_dirs(dest.parent)
     source = source.resolve()                # of a link, the file it points to: that is what was uploaded
     try:
@@ -87,5 +94,3 @@ def _link(source: pathlib.Path, dest: pathlib.Path, size: int) -> None:
         if exc.errno not in (errno.EXDEV, errno.EPERM):
             raise
         shutil.copyfile(source, dest)
-    if dest.stat().st_size != size:
-        raise StepError(f"{source} changed after it was uploaded")

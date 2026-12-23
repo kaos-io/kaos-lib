@@ -57,14 +57,17 @@ def step_root(step: str) -> Optional[pathlib.Path]:
 def _open(path) -> None:
     if os.path.islink(path):
         return
-    mode = FOLDER_MODE if os.path.isdir(path) else FILE_MODE
-    if os.stat(path).st_mode & 0o7777 != mode:       # only the owner may set it: leave what is already right
+    now = os.stat(path).st_mode & 0o7777
+    # A file may be a hard link to the step's own file: it only gets bits, it loses none.
+    mode = FOLDER_MODE if os.path.isdir(path) else now | FILE_MODE
+    if now != mode:                                  # only the owner may set it: leave what is already right
         os.chmod(path, mode)
 
 
 def open_to_group(path) -> None:
-    """Give a file or a folder tree the library just created the modes of the run disk (folders 2775, files 664), so
-    that the next step, another user of the same group, can use it. Nothing happens to a path that is not on it."""
+    """Give a file or a folder tree the library just created the modes of the run disk (folders 2775, files at least
+    664: a bit a file has stays), so that the next step, another user of the same group, can use it. Nothing happens to
+    a path that is not on it."""
     if not on_disk(path):
         return
     _open(path)

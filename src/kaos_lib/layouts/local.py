@@ -151,12 +151,13 @@ def marker_matches(directory: pathlib.Path, repo: str, commit: str, prefix: Opti
 
 
 def write_marker(directory: pathlib.Path, repo: str, commit: str, prefix: Optional[str] = None,
-                 owner: Optional[str] = None, include: Optional[list] = None) -> None:
-    """Say that ``directory`` is a finished copy of (owner, repo, commit, prefix, include): the last thing written."""
+                 owner: Optional[str] = None, include: Optional[list] = None, stamped: Optional[dict] = None) -> None:
+    """Say that ``directory`` is a finished copy of (owner, repo, commit, prefix, include): the last thing written.
+    ``stamped`` is the ``stamp`` of the folder when the caller took and checked it (default: taken now)."""
     marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
     if include:
         marker["include"] = list(include)
-    marker_file(directory).write_text(json.dumps({**marker, **stamp(directory)}))
+    marker_file(directory).write_text(json.dumps({**marker, **(stamped or stamp(directory))}))
     rundisk.open_to_group(marker_file(directory))
 
 

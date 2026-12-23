@@ -220,6 +220,58 @@ def test_changed_file_means_no_record(disk, monkeypatch, lake, capsys, change):
     assert held(consume(monkeypatch, lake, result)) == FILES and len(downloads(lake)) == len(FILES)
 
 
+@pytest.mark.parametrize("moment", ["linking", "opening", "publishing"])
+def test_a_file_that_grows_while_it_is_recorded_is_not_a_hit(disk, monkeypatch, lake, capsys, moment):
+    """A process of the step still appends to a file that was linked already."""
+    def grow():
+        with (out_folder(disk) / "a/1.bin").open("ab") as fh:
+            fh.write(b" MORE")
+
+    module, name = {"linking": (os, "link"), "opening": (rundisk, "open_to_group"),
+                    "publishing": (os, "replace")}[moment]
+    real, seen = getattr(module, name), []
+
+    def then_grow(*args, **kwargs):
+        done = real(*args, **kwargs)
+        if "cache" in str(args[-1]) and (out_folder(disk) / "a/1.bin").exists():
+            seen.append(args)
+            if len(seen) == (1 if moment == "publishing" else 2):      # the second file, the walk over all files
+                grow()
+        return done
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, then_grow)
+        result = produce(patch, lake)
+    assert result["status"] == "ok" and seen
+    if moment != "publishing":                               # seen before the copy was published
+        assert cached(disk) == [] and len(warnings(capsys)) == 1
+    assert held(consume(monkeypatch, lake, result)) == FILES and len(downloads(lake)) == len(FILES)
+
+
+def test_a_killed_hand_over_leaves_no_marker_of_a_wrong_folder(disk, lake, monkeypatch):
+    """The old marker of a folder that is gone does not outlive the moment the new folder is put in its place."""
+    args = sealed(disk, lake, "c1")
+    target = local.cache_dir(DATASET, "c1")
+    target.parent.mkdir(parents=True)
+    local.marker_file(target).write_text("{}")
+    there, real = [], os.replace
+
+    def replace(*paths):
+        there.append(local.marker_file(target).exists())
+        return real(*paths)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert handover.record(*args) is True and there == [False]
+
+
+@pytest.mark.parametrize("before, after", [(0o755, 0o775), (0o600, 0o664), (0o664, 0o664)])
+def test_a_linked_file_keeps_the_mode_bits_it_had(disk, monkeypatch, lake, before, after):
+    result = produce(monkeypatch, lake, fill=lambda f: (f / "a/1.bin").chmod(before))
+    data = consume(monkeypatch, lake, result)
+    for folder in (data, out_folder(disk)):
+        assert stat.S_IMODE((folder / "a/1.bin").stat().st_mode) == after
+
+
 def test_a_file_changed_after_the_record_is_downloaded_again(disk, monkeypatch, lake):
     result = produce(monkeypatch, lake)
     (out_folder(disk) / "a/1.bin").write_bytes(b"new")                     # same size, in place: the link shows it
