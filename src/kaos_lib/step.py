@@ -908,7 +908,7 @@ def _watch_exit(run: _Running) -> None:
     def hook(kind, exc, trace):
         run.raised = True
         full = rundisk.full_disk_error(exc)
-        if full:                             # where the step was writing does not matter: the disk is too small
+        if full:                             # where in the code it happened does not matter: the disk is too small
             print(f"ERROR: {full}", file=sys.stderr, flush=True)
         elif isinstance(exc, KaosLibError):    # its message says what happened and what to do: one line, no traceback
             print(f"ERROR: {exc}{_where(trace)}", file=sys.stderr, flush=True)

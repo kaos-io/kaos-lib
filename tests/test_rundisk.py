@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -277,12 +278,20 @@ def test_opening_a_tree_leaves_what_a_link_points_to(disk, tmp_path):
 
 
 # ---------------------------------------------------------------------------------------------------- the sweep
-def half_written(cache):
+def aged(tree, seconds):
+    """Everything in ``tree`` was last changed ``seconds`` ago."""
+    then = time.time() - seconds
+    for path in [*tree.rglob("*"), tree]:
+        os.utime(path, (then, then))
+
+
+def half_written(cache, age=660):
     """The two depths a download can be cut at: a dataset of the project, and one another project shares."""
     parts = [cache / "dataset-raw-images" / "c1.part-abc", cache / "team" / "dataset-x" / "c2.part-def"]
     for part in parts:
         part.mkdir(parents=True)
         (part / "1.bin").write_bytes(b"half")
+        aged(part, age)
     return parts
 
 
@@ -291,15 +300,49 @@ def test_a_half_written_copy_is_removed_when_a_step_starts_and_a_finished_one_st
                                   client=fake.client())
     own = folder / "mine.part-1"                                          # a folder inside a finished copy
     own.mkdir()
+    aged(folder.parent, 660)
+    record = json.loads(local.marker_file(folder).read_text())            # the aging changed the files' times
+    local.marker_file(folder).write_text(json.dumps({**record, **local.stamp(folder)}))
     parts = half_written(disk / "cache")
     begin(monkeypatch, fake.client())
     assert not any(p.exists() for p in parts)
     assert own.is_dir() and local.marker_matches(folder, "dataset-raw-images", raw)
 
 
+@pytest.mark.parametrize("newest", ["a/deep/1.bin", "a/deep", "."])
+def test_a_download_that_is_still_running_is_kept(disk, newest):
+    """Another process of the step, or another step's pod, may be writing it: anything in it changed just now."""
+    part = disk / "cache" / "dataset-raw-images" / "c1.part-abc"
+    (part / "a" / "deep").mkdir(parents=True)
+    (part / "a" / "deep" / "1.bin").write_bytes(b"half")
+    now = time.time()
+    aged(part, 3600)
+    os.utime(part / newest, (now, now))
+    rundisk.sweep_parts(disk / "cache", now=now + rundisk.STALE_PART_SECONDS - 1)
+    assert (part / "a" / "deep" / "1.bin").is_file()
+    rundisk.sweep_parts(disk / "cache", now=now + 660)
+    assert not part.exists() and part.parent.is_dir()
+
+
+def test_a_download_that_ends_while_it_is_looked_at_is_kept(disk, monkeypatch):
+    part = half_written(disk / "cache")[0]
+    real = os.lstat
+
+    def gone(path, *args, **kwargs):
+        if str(path).endswith("1.bin"):
+            raise FileNotFoundError(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", gone)
+    rundisk.sweep_parts(disk / "cache")
+    monkeypatch.undo()
+    assert part.is_dir()
+
+
 def test_the_sweep_does_not_follow_a_link(disk, tmp_path, monkeypatch):
     part = tmp_path / "away" / "c1.part-abc"
     part.mkdir(parents=True)
+    aged(part, 660)
     (disk / "cache").mkdir()
     (disk / "cache" / "repo").symlink_to(tmp_path / "away")
     begin(monkeypatch)
@@ -317,11 +360,27 @@ def test_a_cache_that_is_not_on_a_run_disk_is_never_swept(tmp_path, monkeypatch,
 
 
 # ----------------------------------------------------------------------------------------------- the disk is full
-def test_no_space_left_is_the_full_disk_error_only_with_a_run_disk(disk, monkeypatch):
-    exc = OSError(errno.ENOSPC, "No space left on device")
+def no_space(*names):
+    exc = OSError(errno.ENOSPC, "No space left on device", *map(str, names[:1]))
+    if len(names) > 1:
+        exc.filename2 = str(names[1])
+    return exc
+
+
+@pytest.fixture
+def free(monkeypatch):
+    """Sets how much space the run disk has left."""
+    def left(count):
+        monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(10 ** 12, 10 ** 12 - count, count))
+    left(10 ** 11)
+    return left
+
+
+def test_no_space_left_on_the_run_disk_is_the_full_disk_error(disk, monkeypatch, free):
+    exc = no_space(disk / "steps" / "prepare" / "x.bin")
     found = rundisk.full_disk_error(exc)
     assert isinstance(found, RunDiskFull) and isinstance(found, StepError) and str(found) == FULL % disk
-    assert rundisk.full_disk_error(OSError(errno.EACCES, "Permission denied")) is None
+    assert rundisk.full_disk_error(OSError(errno.EACCES, "Permission denied", str(disk / "x"))) is None
     monkeypatch.delenv("KAOS_RUN_DISK_SIZE")
     assert str(rundisk.full_disk_error(exc)) == (f"run disk full: {disk} has no space left. Start the run again with a "
                                                  "larger run disk.")
@@ -329,24 +388,65 @@ def test_no_space_left_is_the_full_disk_error_only_with_a_run_disk(disk, monkeyp
     assert rundisk.full_disk_error(exc) is None
 
 
-def test_no_space_left_while_a_tree_is_copied_is_the_full_disk_error_too(disk, tmp_path):
+def test_no_space_left_on_another_disk_is_not_the_full_disk_error(disk, tmp_path, free):
+    free(0)                                                       # the path decides, whatever the run disk has left
+    assert rundisk.full_disk_error(no_space(tmp_path / "work" / "output" / "x")) is None
+
+
+def test_of_two_paths_the_one_that_was_written_decides(disk, tmp_path, free):
+    assert rundisk.full_disk_error(no_space(tmp_path / "x", disk / "x")) is not None
+    assert rundisk.full_disk_error(no_space(disk / "x", tmp_path / "x")) is None      # copied off the run disk
+
+
+def test_without_a_path_the_space_left_on_the_run_disk_decides(disk, free):
+    limit = 64 * 1024 * 1024
+    free(limit)
+    assert rundisk.full_disk_error(no_space()) is None
+    free(limit - 1)
+    assert str(rundisk.full_disk_error(no_space())) == FULL % disk
+    assert rundisk.full_disk_error(OSError(errno.ENOSPC, "No space left on device", 7)) is not None   # an open file's number
+
+
+def test_no_space_left_while_a_tree_is_copied_is_judged_by_where_it_was_copied_to(disk, tmp_path, free):
     def copy(src, dst):
-        raise OSError(errno.ENOSPC, "No space left on device")
+        raise no_space()
 
     (tmp_path / "tree").mkdir()
     (tmp_path / "tree" / "1.bin").write_bytes(b"one")
-    with pytest.raises(shutil.Error) as failed:                   # what copying a writable input raises: no errno
-        shutil.copytree(tmp_path / "tree", tmp_path / "copy", copy_function=copy)
-    assert str(rundisk.full_disk_error(failed.value)) == FULL % disk
-    assert rundisk.full_disk_error(shutil.Error([("a", "b", "[Errno 13] Permission denied")])) is None
+    for target, full in ((disk / "copy", True), (tmp_path / "copy", False)):
+        with pytest.raises(shutil.Error) as failed:               # what copying a writable input raises: no errno
+            shutil.copytree(tmp_path / "tree", target, copy_function=copy)
+        assert (rundisk.full_disk_error(failed.value) is not None) is full
+    assert rundisk.full_disk_error(shutil.Error([("a", str(disk / "b"), "[Errno 13] Permission denied")])) is None
+    assert rundisk.full_disk_error(shutil.Error("Destination path already exists")) is None
 
 
-def run_full(tmp_path):
-    """A step in its own process whose write finds no space: exit code and stderr."""
+@pytest.mark.parametrize("gate", [True, False])
+def test_a_download_that_fills_the_disk_is_told_after_its_half_copy_is_removed(tmp_path, monkeypatch, fake, raw, free,
+                                                                               gate):
+    """A failed write names no file, and removing the half copy frees the space again before the step ends."""
+    (tmp_path / "disk").mkdir()
+    monkeypatch.setenv("KUBECORE_CACHE_DIR", str(tmp_path / "disk" / "cache"))
+    if gate:
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+
+    def download(*args):
+        raise no_space()
+
+    monkeypatch.setattr(local, "download_prefixes", download)
+    with pytest.raises(OSError) as failed:
+        datasets.materialize(datasets.DatasetRef("dataset-raw-images", "latest"), layout="raw", client=fake.client())
+    assert not list((tmp_path / "disk").rglob("*.part-*"))
+    assert (rundisk.full_disk_error(failed.value) is not None) is gate
+    assert gate or failed.value.filename is None                  # without a run disk the error is as it was
+
+
+def run_full(tmp_path, file):
+    """A step in its own process that finds no space for ``file``: exit code and stderr."""
     script = tmp_path / "entry.py"
     script.write_text("import errno\nfrom kaos_lib import step\nstep.WORK = %r\nstep.RESULT_FILE = %r\nstep.start()\n"
-                      "raise OSError(errno.ENOSPC, 'No space left on device')\n"
-                      % (str(tmp_path / "work"), str(tmp_path / "work" / "output" / "kaos-result.json")))
+                      "raise OSError(errno.ENOSPC, 'No space left on device', %r)\n"
+                      % (str(tmp_path / "work"), str(tmp_path / "work" / "output" / "kaos-result.json"), str(file)))
     env = {**os.environ, "PYTHONPATH": str(pathlib.Path(kaos_lib.__file__).parent.parent),
            step.ENV: lock.wire(context())}
     done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120)
@@ -354,9 +454,13 @@ def run_full(tmp_path):
 
 
 def test_a_full_run_disk_ends_the_step_with_one_line(disk, tmp_path):
-    assert run_full(tmp_path) == (1, "ERROR: " + FULL % disk + "\n")
+    assert run_full(tmp_path, disk / "x.bin") == (1, "ERROR: " + FULL % disk + "\n")
 
 
-def test_without_a_run_disk_a_full_disk_is_the_error_it_was(tmp_path):
-    code, err = run_full(tmp_path)
-    assert code == 1 and "Traceback" in err and "No space left on device" in err and "run disk" not in err
+@pytest.mark.parametrize("gate", [False, True])
+def test_a_full_disk_that_is_not_the_run_disk_is_the_error_it_was(tmp_path, monkeypatch, gate):
+    if gate:
+        (tmp_path / "disk").mkdir()
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    code, err = run_full(tmp_path, tmp_path / "work" / "x.bin")
+    assert code == 1 and "Traceback" in err and "No space left on device" in err and "run disk full" not in err

@@ -12,12 +12,15 @@ import errno
 import os
 import pathlib
 import shutil
+import time
 from typing import Optional
 
 from .errors import RunDiskFull, StepError
 
 DISK_ENV, SIZE_ENV = "KAOS_RUN_DISK", "KAOS_RUN_DISK_SIZE"
 FOLDER_MODE, FILE_MODE = 0o2775, 0o664
+STALE_PART_SECONDS = 600               # a half-written copy in which nothing changed for this long is nobody's
+FULL_BELOW = 64 * 1024 * 1024          # bytes free on the run disk under which it counts as full
 
 
 def run_disk() -> Optional[pathlib.Path]:
@@ -80,11 +83,29 @@ def make_dirs(folder: pathlib.Path, exist_ok: bool = True) -> None:
         _open(path)
 
 
-def sweep_parts(cache: pathlib.Path) -> None:
-    """Remove the half-written copies (``*.part-*``) a killed step left in the dataset cache. The steps of a run with a
-    disk run one at a time, so none is in use. A cache that is not on the run disk is left alone (other processes may be
-    downloading into it), and so is everything inside a finished copy."""
+def _last_change(tree: pathlib.Path) -> float:
+    """When the folder or anything in it was last modified; OSError when it changes while it is read."""
+    def stop(exc):
+        raise exc
+
+    times = [os.lstat(tree).st_mtime]
+    for parent, folders, files in os.walk(tree, onerror=stop):
+        times += [os.lstat(os.path.join(parent, name)).st_mtime for name in folders + files]
+    return max(times)
+
+
+def sweep_parts(cache: pathlib.Path, now: Optional[float] = None) -> None:
+    """Remove the half-written copies (``*.part-*``) a killed step left in the dataset cache: those in which nothing
+    changed for ``STALE_PART_SECONDS`` before ``now`` (default: the time it is), since another process may still be
+    downloading. A cache that is not on the run disk is left alone, and so is everything inside a finished copy."""
     from .layouts.local import marker_file
+    now = time.time() if now is None else now
+
+    def stale(part: pathlib.Path) -> bool:
+        try:
+            return now - _last_change(part) > STALE_PART_SECONDS
+        except OSError:                                      # someone is at work in it
+            return False
 
     def sweep(folder: pathlib.Path, depth: int) -> None:      # [<owner>/]<repo>/<commit>
         try:
@@ -93,7 +114,8 @@ def sweep_parts(cache: pathlib.Path) -> None:
             return
         for path in found:
             if depth and ".part-" in path.name:
-                shutil.rmtree(path, ignore_errors=True)
+                if stale(path):
+                    shutil.rmtree(path, ignore_errors=True)
             elif depth < 2:
                 sweep(path, depth + 1)
 
@@ -101,13 +123,36 @@ def sweep_parts(cache: pathlib.Path) -> None:
         sweep(cache, 0)
 
 
-def full_disk_error(exc: BaseException) -> Optional[RunDiskFull]:
-    """The one message for "no space left" on a run with a run disk; None for any other error and without a disk."""
-    disk = run_disk()
-    if disk is None or not isinstance(exc, OSError):
+def _no_space_for(exc: BaseException) -> Optional[list]:
+    """The paths that could not be written because a disk is full, empty when the error names none; None when ``exc`` is
+    another error."""
+    if isinstance(exc, shutil.Error):    # copytree gathers its files' failures as (from, to, text), with no errno
+        failed = exc.args[0] if exc.args and isinstance(exc.args[0], list) else []
+        return [to for _, to, why in failed if f"[Errno {errno.ENOSPC}]" in str(why)] or None
+    if not isinstance(exc, OSError) or exc.errno != errno.ENOSPC:
         return None
-    # shutil.copytree gathers the failures of its files into one error that has no errno, only their texts
-    if exc.errno != errno.ENOSPC and not (isinstance(exc, shutil.Error) and f"[Errno {errno.ENOSPC}]" in str(exc)):
+    name = exc.filename if exc.filename2 is None else exc.filename2        # of a copy: from, to
+    return [os.fsdecode(name)] if isinstance(name, (str, bytes, os.PathLike)) else []
+
+
+def name_no_space(exc: OSError, path: pathlib.Path) -> None:
+    """Say in a "no space left" error that names no file (a failed write) that it was ``path``, on the run disk. For code
+    that removes what it wrote before the error is judged: the space left then no longer tells."""
+    if _no_space_for(exc) == [] and on_disk(path):
+        exc.filename = str(path)
+
+
+def full_disk_error(exc: BaseException) -> Optional[RunDiskFull]:
+    """The one message for "no space left" on the run disk; None for any other error, without a run disk, and when
+    another disk is the full one. An error that names no file counts when the run disk has almost nothing left."""
+    disk, paths = run_disk(), _no_space_for(exc)
+    if disk is None or paths is None:
+        return None
+    try:
+        full = any(on_disk(p) for p in paths) if paths else shutil.disk_usage(disk).free < FULL_BELOW
+    except OSError:
+        return None
+    if not full:
         return None
     size = f" ({size_label()})" if size_label() else ""
     return RunDiskFull(f"run disk full: {disk}{size} has no space left. Start the run again with a larger run disk.")

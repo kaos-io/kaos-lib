@@ -276,5 +276,8 @@ def fetch(client: LakeFS, repo: str, commit: str, prefixes, target: pathlib.Path
         os.replace(tmp, target)  # atomic: a half-downloaded copy is never visible as complete
         marker_file(target).write_text(json.dumps({**marker, **stamp(target)}))
         rundisk.open_to_group(marker_file(target))
+    except OSError as exc:
+        rundisk.name_no_space(exc, tmp)                  # before the half copy goes and the disk has space again
+        raise
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
