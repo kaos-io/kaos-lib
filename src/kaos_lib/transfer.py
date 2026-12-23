@@ -58,6 +58,13 @@ def local_manifest(root: pathlib.Path, prefix: str = "") -> dict:
     return {path: (p, p.stat().st_size, _md5(p)) for path, p in local_files(root, prefix).items()}
 
 
+def total_meta(sizes: Iterable[int]) -> dict:
+    """The commit metadata that records a version's totals, from the size of each of its files: ``kaos.files`` and
+    ``kaos.bytes`` as decimal text, what the console shows without listing the version."""
+    sizes = list(sizes)
+    return {"kaos.files": str(len(sizes)), "kaos.bytes": str(sum(sizes))}
+
+
 def fingerprint(root: pathlib.Path) -> str:
     """One hash of a folder's files (path and content): the stand-in for a commit id in a local run."""
     listing = "".join(f"{path} {md5}\n" for path, (_, _, md5) in local_manifest(root).items())

@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from kaos_lib import lock, step, transfer, writer
+from kaos_lib import datasets, lock, step, transfer, writer
 from kaos_lib.errors import AuthError, LakeFSError, StepError
 
 REPO = "dataset-clean"
@@ -781,3 +781,29 @@ def test_an_empty_totals_key_set_by_the_caller_is_replaced_by_the_real_totals(la
                     tag_prefix=writer.keep_prefix("r", "prepare"), message="m",
                     meta={"kaos.run": "r", "kaos.step": "prepare", "kaos.files": "99"})
     assert total_meta(lake, s.commit) == ("3", "11")
+
+
+# ------------------------------------------------- an upload records the same totals (PRD 3183 F-01, AC-01, AC-02)
+def test_an_upload_and_a_step_output_of_the_same_files_carry_the_same_totals(lake, client, tmp_path):
+    data = folder(tmp_path, ONE)
+    (data / ".DS_Store").write_bytes(b"junk")                    # never uploaded, so never counted
+    (data / ".git").mkdir()
+    (data / ".git" / "config").write_bytes(b"junk")
+    sealed_commit = save(client, data)
+    result = datasets.publish_tree(data, "dataset-upload", "first", client=client)
+    assert total_meta(lake, result.commit, "dataset-upload") == total_meta(lake, sealed_commit) == ("3", "11")
+
+
+def test_an_upload_counts_the_whole_version_not_only_what_changed(lake, client, tmp_path):
+    datasets.publish_tree(folder(tmp_path, ONE), "dataset-upload", "first", via_pull_request=False, client=client)
+    changed = {**ONE, "a/2.bin": b"two, changed"}
+    result = datasets.publish_tree(folder(tmp_path, changed, "second"), "dataset-upload", "second", client=client)
+    assert total_meta(lake, result.commit, "dataset-upload") == ("3", str(3 + len(b"two, changed") + 5))
+
+
+def test_an_upload_keeps_the_callers_metadata_but_not_the_callers_totals(lake, client, tmp_path):
+    given = {"note": "mine", "kaos.files": "99", "kaos.bytes": "99"}
+    result = datasets.publish_tree(folder(tmp_path, ONE), "dataset-upload", "first", client=client, metadata=given)
+    meta = lake.commit_meta("dataset-upload", result.commit)[1]
+    assert meta == {"note": "mine", "kaos.files": "3", "kaos.bytes": "11"}
+    assert given == {"note": "mine", "kaos.files": "99", "kaos.bytes": "99"}      # the caller's dict is not changed

@@ -278,4 +278,6 @@ def test_publish_no_validate_uploads_an_invalid_dataset(fake, client, tmp_path):
 def test_publish_records_metadata_on_the_commit(fake, client, dataset_dir):
     result = yolo.publish(dataset_dir, "dataset-default", "m", metadata={"source": "labeler", "n": 3}, client=client)
     log = fake.repos["dataset-default"]["commit_log"]
-    assert log[-1][0] == result.branch and log[-1][3] == {"source": "labeler", "n": "3"}
+    meta = dict(log[-1][3])
+    assert meta.pop("kaos.files").isdigit() and meta.pop("kaos.bytes").isdigit()   # the upload's totals
+    assert log[-1][0] == result.branch and meta == {"source": "labeler", "n": "3"}

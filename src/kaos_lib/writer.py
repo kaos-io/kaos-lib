@@ -35,7 +35,7 @@ import requests
 
 from .errors import LakeFSError, NotFoundError, StepError
 from .lakefs import LakeFS
-from .transfer import apply_plan, local_manifest, plan_mirror, upload
+from .transfer import apply_plan, local_manifest, plan_mirror, total_meta, upload
 
 MAIN = "main"
 KEPT = "k-"               # every dataset version a run sealed is tagged with this start
@@ -220,9 +220,9 @@ def seal(client: LakeFS, repo: str, folder: pathlib.Path, *, name: str, prefix: 
                         "its pipeline declares them in produces=[...]; it is there shortly after that change is "
                         "merged.") from None
     files = {path: (size, md5) for path, (_, size, md5) in local.items()}
-    # The totals of the whole version (every file of the folder, whether uploaded now, copied from an earlier version
-    # or already there), as decimal text: what the console shows without listing the version.
-    meta = {**(meta or {}), "kaos.files": str(len(files)), "kaos.bytes": str(sum(size for size, _ in files.values()))}
+    # The totals of the whole version: every file of the folder, whether uploaded now, copied from an earlier version
+    # or already there.
+    meta = {**(meta or {}), **total_meta(size for size, _ in files.values())}
     s = Sealed(client, repo, name, pathlib.Path(folder), prefix, branch, tag_prefix, message, meta, head, head,
                files=files)
     if tag_prefix and (earlier := _earlier(s)):
