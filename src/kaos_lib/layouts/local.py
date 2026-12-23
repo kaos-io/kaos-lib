@@ -263,11 +263,12 @@ def fetch(client: LakeFS, repo: str, commit: str, prefixes, target: pathlib.Path
     rundisk.make_dirs(target.parent)
     tmp = pathlib.Path(tempfile.mkdtemp(prefix=target.name + ".part-", dir=target.parent))
     try:
+        rundisk.open_to_group(tmp)       # mkdtemp makes it for this user only; a later step may have to remove it
         if download_prefixes(client, repo, commit, prefixes, tmp, strip, keep) == 0 and empty_message:
             raise EmptyDataset(empty_message)
         if finalize:
             finalize(tmp)
-        rundisk.open_to_group(tmp)                       # mkdtemp makes it for this user only
+        rundisk.open_to_group(tmp)                       # now with its files
         marker = {"repo": repo, "commit": commit, "prefix": prefix, "owner": owner}
         if include:
             marker["include"] = list(include)

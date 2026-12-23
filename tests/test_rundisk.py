@@ -96,6 +96,16 @@ def test_without_a_run_disk_the_step_folders_are_where_they_were(tmp_path, monke
     assert not (tmp_path / "missing").exists()
 
 
+def test_without_a_run_disk_a_step_starts_where_no_cache_folder_can_be_found(monkeypatch):
+    """A container user with no home: only a step that downloads needs the cache."""
+    def home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.delenv("KUBECORE_CACHE_DIR")
+    monkeypatch.setattr(pathlib.Path, "home", home)
+    assert begin(monkeypatch).step == "prepare"
+
+
 def test_a_file_is_not_a_run_disk(tmp_path, monkeypatch):
     (tmp_path / "file").write_text("")
     monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "file"))
@@ -174,6 +184,20 @@ def test_a_step_folder_that_is_a_link_is_refused_and_nothing_is_emptied(disk, mo
     with pytest.raises(StepError, match="is a link"):
         step.output("images")
     assert (kept / "1.bin").read_bytes() == b"one"
+
+
+@pytest.mark.parametrize("kind", ["outputs", "scratch", "inputs"])
+def test_a_link_out_of_the_steps_folder_is_refused_and_nothing_is_emptied(disk, monkeypatch, fake, raw, kind):
+    kept = disk / "steps" / "a" / kind / {"outputs": "images", "inputs": "raw", "scratch": ""}[kind] / "1.bin"
+    kept.parent.mkdir(parents=True)
+    kept.write_bytes(b"one")
+    (disk / "steps" / "b").mkdir()
+    (disk / "steps" / "b" / kind).symlink_to(disk / "steps" / "a" / kind)
+    begin(monkeypatch, fake.client(), name="b", commit=raw)
+    with pytest.raises(StepError, match="outside the step's own folder"):
+        {"outputs": lambda: step.output("images"), "scratch": step.workdir,
+         "inputs": lambda: step.input("raw", writable=True)}[kind]()
+    assert kept.read_bytes() == b"one"
 
 
 @pytest.mark.parametrize("gate", [False, True])
@@ -289,8 +313,8 @@ def half_written(cache, age=660):
     """The two depths a download can be cut at: a dataset of the project, and one another project shares."""
     parts = [cache / "dataset-raw-images" / "c1.part-abc", cache / "team" / "dataset-x" / "c2.part-def"]
     for part in parts:
-        part.mkdir(parents=True)
-        (part / "1.bin").write_bytes(b"half")
+        rundisk.make_dirs(part / "a")                                    # as the download makes them
+        (part / "a" / "1.bin").write_bytes(b"half")
         aged(part, age)
     return parts
 
@@ -322,6 +346,41 @@ def test_a_download_that_is_still_running_is_kept(disk, newest):
     assert (part / "a" / "deep" / "1.bin").is_file()
     rundisk.sweep_parts(disk / "cache", now=now + 660)
     assert not part.exists() and part.parent.is_dir()
+
+
+@pytest.mark.parametrize("gate", [True, False])
+def test_a_running_download_on_the_disk_can_be_removed_by_the_group(tmp_path, monkeypatch, fake, umask, gate):
+    """A step killed in the middle leaves its half copy as it is then: the next step, another user, removes it only
+    when every folder in it is group-writable already."""
+    fake.add_repo("dataset-deep", metadata={"kaos.kind": "dataset"},
+                  files={"a/b/c/1.bin": b"one", "a/b/2.bin": b"two", "d/3.bin": b"three"})
+    (tmp_path / "disk").mkdir()
+    monkeypatch.setenv("KUBECORE_CACHE_DIR", str(tmp_path / "disk" / "cache"))
+    if gate:
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    real, seen = local.download_prefixes, {}
+
+    def download(client, repo, commit, prefixes, dest, *args):
+        seen["empty"] = mode(dest) & 0o777
+        count = real(client, repo, commit, prefixes, dest, *args)
+        seen["below"] = {mode(p) & 0o777 for p in dest.rglob("*") if p.is_dir()}
+        return count
+
+    monkeypatch.setattr(local, "download_prefixes", download)
+    datasets.materialize(datasets.DatasetRef("dataset-deep", "latest"), layout="raw", client=fake.client())
+    assert seen == ({"empty": 0o775, "below": {0o775}} if gate else {"empty": 0o700, "below": {0o755}})
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can remove everything")
+@pytest.mark.parametrize("closed", [0o000, 0o500])      # cannot be read; can be read and not emptied
+def test_a_half_copy_that_cannot_be_removed_is_skipped_and_the_step_starts(disk, monkeypatch, closed):
+    stuck, other = half_written(disk / "cache")
+    (stuck / "a").chmod(closed)
+    try:
+        begin(monkeypatch)
+        assert stuck.is_dir() and not other.exists()
+    finally:
+        (stuck / "a").chmod(0o700)
 
 
 def test_a_download_that_ends_while_it_is_looked_at_is_kept(disk, monkeypatch):
@@ -356,7 +415,7 @@ def test_a_cache_that_is_not_on_a_run_disk_is_never_swept(tmp_path, monkeypatch,
         monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
     parts = half_written(tmp_path / "cache")
     begin(monkeypatch)
-    assert all((p / "1.bin").is_file() for p in parts)
+    assert all((p / "a" / "1.bin").is_file() for p in parts)
 
 
 # ----------------------------------------------------------------------------------------------- the disk is full

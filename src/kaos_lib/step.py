@@ -64,11 +64,17 @@ def _work(path: str) -> pathlib.Path:
     return pathlib.Path(here + path[len(WORK):]) if here and path.startswith(WORK) else pathlib.Path(path)
 
 
-def _own_folder(step: Step) -> pathlib.Path:
-    """Where the step's outputs, scratch and writable inputs live: its own folder on the run disk when the run has one,
-    else ``kaos`` in the working folder. A local run always has its own working folder."""
+def _own_folder(step: Step, *parts: str) -> pathlib.Path:
+    """Where the step's outputs, scratch and writable inputs live: ``parts`` below its own folder on the run disk when
+    the run has one, else below ``kaos`` in the working folder. A local run always has its own working folder. These
+    folders are emptied, so on the run disk one that a link takes outside the step's folder is refused."""
     root = None if os.environ.get(LOCAL_WORK_ENV) else rundisk.step_root(step.step)
-    return root or _work(WORK) / "kaos"
+    if root is None:
+        return (_work(WORK) / "kaos").joinpath(*parts)
+    folder = root.joinpath(*parts)
+    if not folder.resolve().is_relative_to(root.resolve()):
+        _fail(f"{folder} is a link to a place outside the step's own folder on the run disk. Nothing was changed.")
+    return folder
 
 
 @dataclass(frozen=True)
@@ -368,7 +374,8 @@ def start(environ=None) -> Step:
     for read in step.ledger.reads:  # every declared input is part of what the step read, opened or not
         lock.current().record(read.repo, read.ref, read.commit, read.owner, read.name)
     _running = _Running(step)
-    rundisk.sweep_parts(local.cache_root())
+    if rundisk.run_disk():          # only then: without a home folder there may be no cache folder to name
+        rundisk.sweep_parts(local.cache_root())
     trackertoken.watch()
     _watch_exit(_running)
     return step
@@ -423,7 +430,7 @@ def input(name: str, optional: bool = False, writable: bool = False,  # noqa: A0
     run = _need()
     key = name if item is None else f"{name}.{item}"
     if key not in run.copies:      # a real copy: a tool may rewrite a file, so no link may reach the staged one
-        run.copies[key] = _fresh(_own_folder(run.step) / "inputs" / key, f"input '{name}'")
+        run.copies[key] = _fresh(_own_folder(run.step, "inputs", key), f"input '{name}'")
         shutil.copytree(found, run.copies[key], symlinks=True, dirs_exist_ok=True)
         rundisk.open_to_group(run.copies[key])
     return run.copies[key]
@@ -616,7 +623,7 @@ def output(name: str) -> pathlib.Path:
     run = _need()
     _produce(run, name)
     if name not in run.outputs:
-        run.outputs[name] = _fresh(_own_folder(run.step) / "outputs" / name, f"output '{name}'")
+        run.outputs[name] = _fresh(_own_folder(run.step, "outputs", name), f"output '{name}'")
     return run.outputs[name]
 
 
@@ -634,7 +641,7 @@ def workdir() -> pathlib.Path:
     Empty at each attempt, never uploaded."""
     run = _need()
     if run.scratch is None:
-        run.scratch = _fresh(_own_folder(run.step) / "scratch", "the work folder")
+        run.scratch = _fresh(_own_folder(run.step, "scratch"), "the work folder")
     return run.scratch
 
 
