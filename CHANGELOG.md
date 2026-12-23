@@ -33,6 +33,8 @@ template.** Nothing in kaos-lib converts an old app.
   through MLflow names it. A model it logs is in `writes` under its model URI (`models:/m-<id>` in MLflow 3); one it registers, as
   `models:/<name>/<version>`; a registered model it loads (`models:/...`) is in `reads`. These entries have `"type": "model"` (writes) and
   `"repo": "mlflow"`; they only add entries, and a step without MLflow has the result it always had.
+- PRD novelcore/kaos#3183 F-01: a dataset upload (`kaosctl dataset push`, `publish_tree`, a layout's `publish`) records `kaos.files`
+  and `kaos.bytes` on its commit, counted as for a version a step saves, so the platform can show the dataset's size.
 - PRD novelcore/kaos#2649 F-32, F-48 (internal, nothing to change in your code): every version a step saves (dataset, model or artifact)
   has `kaos.files` (how many files it holds) and `kaos.bytes` (their total size) on its commit, as decimal text, counted over the whole
   version, also when files were copied from an earlier version and not uploaded. The result of a step that logged to MLflow has

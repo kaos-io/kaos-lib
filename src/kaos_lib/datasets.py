@@ -20,7 +20,7 @@ from typing import Optional
 from . import lock as _lock
 from .errors import DatasetError, LakeFSError, NotFoundError
 from .lakefs import LakeFS
-from .transfer import apply_plan, plan_mirror, upload_tree
+from .transfer import apply_plan, local_manifest, plan_mirror, total_meta, upload_tree
 
 DATASET_PREFIX = "dataset-"
 MAIN = "main"
@@ -420,12 +420,14 @@ def publish_tree(local_dir, repo: str, message: str, via_pull_request: bool = Tr
 
     Creates the repository (with ``labels``) when missing. With
     ``via_pull_request=False`` the commit goes straight to main (admin use only).
-    ``metadata`` is recorded on the commit. Raises DatasetError when the directory is identical to main.
+    ``metadata`` is recorded on the commit, with ``kaos.files`` and ``kaos.bytes``: the totals of the files the
+    version holds, always computed here. Raises DatasetError when the directory is identical to main.
     """
     refuse_shared(repo, "push to")
     c, root = _client(client), pathlib.Path(local_dir)
     created = ensure_repository(c, repo, labels or {LABEL_KIND: "dataset"})
-    plan = plan_mirror(c, repo, MAIN, root)
+    local = local_manifest(root)
+    plan = plan_mirror(c, repo, MAIN, root, manifest=local)
     if plan.empty:
         raise DatasetError(f"nothing to publish: {root} is identical to {repo} main.")
     branch = MAIN
@@ -433,7 +435,8 @@ def publish_tree(local_dir, repo: str, message: str, via_pull_request: bool = Tr
         branch = "draft-" + dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
         c.create_branch(repo, branch, MAIN)
     apply_plan(c, repo, branch, plan)
-    commit = c.commit(repo, branch, message, metadata)
+    totals = total_meta(size for _, size, _ in local.values())
+    commit = c.commit(repo, branch, message, {**(metadata or {}), **totals})
     if not via_pull_request:
         return PublishResult(repo, created, commit, branch)
     pull_id = c.create_pull(repo, branch, MAIN, message)
