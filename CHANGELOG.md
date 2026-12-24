@@ -23,7 +23,8 @@ template.** Nothing in kaos-lib converts an old app.
     platform can show for each hand-over whether the output was taken from the disk or downloaded. On a run with a run disk,
     the result has `inputs`, one entry for each input the step asked for (dataset, model or artifact), by its name:
     `{"source": "run-disk"}` or `{"source": "download", "to": "run-disk"}` (`"to": "machine"` for the machine's own disk), with
-    `bytes` when the copy's record says its size. Without a run disk the result is what it always was. The two lines above are
+    `bytes` when the copy's record says its size. Without a run disk, and in an HPC (Slurm) job, the result is what it always was.
+    The record a later run reuses is kept without `inputs`. The two lines above are
     unchanged.
   - The folder `step.input(name)` returns is read-only, as it always was. On the run disk its files can be hard links to the
     files of the step that made them, so a change in one is a change in both. Use `writable=True` to change files.

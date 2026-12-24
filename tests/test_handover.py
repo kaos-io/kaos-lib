@@ -450,9 +450,9 @@ def test_nothing_is_said_of_a_staged_copy(disk, tmp_path, monkeypatch, lake, cap
 SIZE = sum(len(content) for content in FILES.values())
 
 
-def ended():
+def ended(**values):
     """The step ends; its result as the platform reads it."""
-    step.result()
+    step.result(**values)
     return json.loads(pathlib.Path(step.RESULT_FILE).read_text())
 
 
@@ -568,8 +568,76 @@ def test_a_step_that_fails_writes_no_result_so_nothing_is_said(disk, monkeypatch
 def test_a_result_at_its_limit_leaves_the_sources_out_and_the_step_succeeds(disk, monkeypatch, lake):
     result = produce(monkeypatch, lake)
     consume(monkeypatch, lake, result)
-    monkeypatch.setattr(step, "RESULT_CAP", lock.cost(lock.wire(step._result({}, lock.current().writes))))
+    monkeypatch.setattr(step, "INPUTS_CAP", lock.cost(lock.wire(step._result({}, lock.current().writes))))
     assert set(ended()) == {"version", "status", "values", "reads", "writes"}
+
+
+def test_the_sources_leave_room_in_the_result(disk, monkeypatch, lake):
+    assert step.INPUTS_CAP == 6 * 1024 < step.RESULT_CAP
+    result = produce(monkeypatch, lake)
+    consume(monkeypatch, lake, result)
+    without = lock.cost(lock.wire(step._result({"pad": ""}, lock.current().writes)))
+    told = ended(pad="x" * (step.INPUTS_CAP - without))            # the result alone is at 6 KiB: still a result
+    assert "inputs" not in told and len(told["values"]["pad"]) == step.INPUTS_CAP - without
+
+
+def test_the_record_of_the_run_is_kept_without_the_sources(disk, monkeypatch, lake):
+    from kaos_lib import record
+    result = produce(monkeypatch, lake)
+    consume(monkeypatch, lake, result)
+    told = ended()
+    kept = record.read(lake.client(), "hera-demo", "hera-demo-x7k2p", "train")["result"]
+    assert "inputs" in told and "inputs" not in kept
+    assert kept == {k: v for k, v in told.items() if k != "inputs"}     # a step that reuses it reports no source
+    begin(monkeypatch, lake, "evaluate", upstream={"train": kept})
+    assert "inputs" not in ended()
+
+
+def test_the_record_of_a_skipped_step_is_kept_without_the_sources(disk, monkeypatch, lake):
+    from kaos_lib import record
+    result = produce(monkeypatch, lake)
+    consume(monkeypatch, lake, result)
+    with pytest.raises(SystemExit):
+        step.skip("not good enough")
+    assert record.read(lake.client(), "hera-demo", "hera-demo-x7k2p", "train")["result"] == {
+        "version": 1, "status": "skipped", "reason": "not good enough"}
+
+
+def test_a_marker_that_cannot_be_read_never_fails_the_step(disk, monkeypatch, lake):
+    result = produce(monkeypatch, lake, "artifact")
+    consume(monkeypatch, lake, result)
+    run = step._need()
+    run.sources.clear()
+    copy = next((disk / "cache").rglob("*" + local.MARKER))
+    folder = copy.with_name(copy.name[:-len(local.MARKER)])
+    for text in ("{not json", "[1, 2]", '"text"', '{"bytes": true}', '{"bytes": -1}', '{"bytes": "9"}'):
+        copy.write_text(text)
+        run.sources.clear()
+        step._came_from(run, "out", folder, False)
+        assert run.sources == {"out": {"source": "run-disk"}}
+    assert "inputs" in ended()
+
+
+def test_a_path_that_cannot_be_resolved_never_fails_the_step(disk, monkeypatch, lake):
+    result = produce(monkeypatch, lake)
+    shutil.rmtree(disk / "cache")
+
+    def broken(path):
+        raise OSError(errno.ELOOP, "too many levels of symbolic links")
+    real = rundisk.on_disk
+    monkeypatch.setattr(rundisk, "on_disk", lambda path: (broken if sys._getframe(1).f_code.co_name == "_came_from"
+                                                          else real)(path))         # only where the source is noted
+    assert held(consume(monkeypatch, lake, result)) == FILES
+    assert "inputs" not in ended()
+
+
+@pytest.mark.parametrize("env", ["KAOS_STAGED_ROOT", "SLURM_JOB_ID"])
+def test_an_hpc_job_never_writes_the_sources(disk, tmp_path, monkeypatch, lake, env):
+    result = produce(monkeypatch, lake)
+    (tmp_path / "staged").mkdir()
+    monkeypatch.setenv(env, str(tmp_path / "staged") if env == "KAOS_STAGED_ROOT" else "4711")
+    consume(monkeypatch, lake, result)
+    assert set(ended()) == {"version", "status", "values", "reads", "writes"}    # the HPC runner refuses any other field
 
 
 def test_an_older_kaos_lib_reads_a_result_with_sources(disk, monkeypatch, lake):
