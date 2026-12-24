@@ -17,6 +17,8 @@ template.** Nothing in kaos-lib converts an old app.
     The result file stays where it was.
   - An output that `step.result()` saved is left on the disk, and the next step takes it without a download. When that
     is not possible, the step prints one warning and still succeeds, and the next step downloads as before.
+  - `step.input(name)` of a dataset says where it came from: `input '<name>': taken from the run disk, nothing downloaded.` or
+    `input '<name>': downloaded to the run disk.`
   - The folder `step.input(name)` returns is read-only, as it always was. On the run disk its files can be hard links to the
     files of the step that made them, so a change in one is a change in both. Use `writable=True` to change files.
   - A step that starts removes half-finished downloads in which nothing changed for 10 minutes.

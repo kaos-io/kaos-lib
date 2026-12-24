@@ -515,7 +515,10 @@ def _dataset(run: _Running, datasets, name: str, read: lock.Read) -> pathlib.Pat
             _kept_and_changed(run.step, name, read.repo, read.commit, read.owner)
             print(f"input '{name}': no whole staged copy of {read.repo} at {read.commit}; downloading it.", flush=True)
         ref = datasets.DatasetRef(read.repo, read.ref, owner=read.owner)
-        entry = datasets.materialize(ref, client=run.client, commit=read.commit)
+        entry, fetched = datasets._materialize(ref, client=run.client, commit=read.commit)
+        if not staged and rundisk.on_disk(local.cache_dir(read.repo, read.commit, owner=read.owner)):
+            how = "downloaded to the run disk" if fetched else "taken from the run disk, nothing downloaded"
+            print(f"input '{name}': {how}.", flush=True)
     return entry if entry.is_dir() else entry.parent
 
 
