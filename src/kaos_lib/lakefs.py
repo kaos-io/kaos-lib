@@ -42,6 +42,14 @@ def _now() -> float:
     return time.time()
 
 
+def _rewind(kw: dict) -> None:
+    """Before a request is sent again: a file being uploaded is read from its start, not from where the first try
+    left it (the server may have read some or all of it before it answered)."""
+    body = kw.get("data")
+    if hasattr(body, "seek"):
+        body.seek(0)
+
+
 def _q(value: str) -> str:
     return quote(value, safe="")
 
@@ -145,6 +153,7 @@ class LakeFS:
             # The key may have ended, or the share may be gone: ask for a new key once and try once more.
             resp.close()
             self._renew(generation, what, repo)
+            _rewind(kw)
             resp = self.session.request(method, f"{self.base_url}/api/v1{path}", **kw)
             if resp.status_code in _REFUSED and repo in self._served:
                 raise self._withdrawn(what)     # read before, refused now with a new key: the share is gone
@@ -152,6 +161,7 @@ class LakeFS:
             # The platform may have written a new key since: read the file once, and try once more with a different key.
             if self._reread_key_file(force=True) or self._generation != generation:
                 resp.close()
+                _rewind(kw)
                 resp = self.session.request(method, f"{self.base_url}/api/v1{path}", **kw)
         if resp.status_code in ok:
             if repo:
@@ -385,9 +395,13 @@ class LakeFS:
                 fh.write(chunk)
 
     def upload_object(self, repo: str, branch: str, path: str, local: pathlib.Path) -> None:
+        """Send one file as the body of the request, read from disk while it is sent: the memory an upload takes
+        does not grow with the file (a form upload is built whole in memory first)."""
         with local.open("rb") as fh:
-            self._call("POST", f"/repositories/{_q(repo)}/branches/{_q(branch)}/objects",
-                       params={"path": path}, files={"content": (local.name, fh)}, what=f"upload {path}")
+            # an empty file is sent as zero bytes with a length; a stream of no length would be sent in chunks
+            body = fh if local.stat().st_size else b""
+            self._call("POST", f"/repositories/{_q(repo)}/branches/{_q(branch)}/objects", params={"path": path},
+                       data=body, headers={"Content-Type": "application/octet-stream"}, what=f"upload {path}")
 
     def copy_object(self, repo: str, branch: str, path: str, src_path: str, src_ref: str) -> None:
         """Put the object ``src_path`` of ``src_ref`` (a commit id pins it) on ``branch`` as ``path``, copied by the

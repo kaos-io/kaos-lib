@@ -170,7 +170,7 @@ class FakeLakeFS(BaseAdapter):
                 self.posted.append((path, json.loads(req.body) if req.body else None))
             answer = self.kaos.get(path, (404, b"<html><body>404 page not found</body></html>"))
             return answer(req) if callable(answer) else answer
-        m, body = req.method, (json.loads(req.body) if req.body and not _is_multipart(req) else {})
+        m, body = req.method, (json.loads(req.body) if req.body and not _is_upload(req) else {})
         parts = [unquote(p) for p in path.strip("/").split("/")]
         if parts == ["repositories"]:
             if m == "GET":
@@ -255,7 +255,7 @@ class FakeLakeFS(BaseAdapter):
                 self.writes.pop()
                 return self.upload_answers.pop(0), {"message": "try again"}
             if m == "POST":
-                b["staged"][q["path"]] = _multipart_content(req)
+                b["staged"][q["path"]] = _uploaded_content(req)
                 r.setdefault("mtimes", {})[q["path"]] = next(self._ids)   # write order stands in for mtime
             else:
                 b["staged"][q["path"]] = None
@@ -313,6 +313,17 @@ class FakeLakeFS(BaseAdapter):
 
 def _is_multipart(req):
     return "multipart" in (req.headers.get("Content-Type") or "")
+
+
+def _is_upload(req):
+    return _is_multipart(req) or "octet-stream" in (req.headers.get("Content-Type") or "")
+
+
+def _uploaded_content(req) -> bytes:
+    """The bytes of an upload: the body itself (read from the file the client streams), or the part of a form."""
+    if _is_multipart(req):
+        return _multipart_content(req)
+    return req.body.read() if hasattr(req.body, "read") else (req.body or b"")
 
 
 def _multipart_content(req) -> bytes:
