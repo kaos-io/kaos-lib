@@ -391,3 +391,56 @@ def test_another_folder_in_its_place_is_never_removed(disk, lake, capsys):
     write(target, {"mine.txt": b"keep"})
     assert handover.record(*sealed(disk, lake, "c1")) is False
     assert held(target) == {"mine.txt": b"keep"} and cached(disk) == ["c1"] and len(warnings(capsys)) == 1
+
+
+# ------------------------------------------------------------------------------- the step says where an input came from
+TAKEN = "input 'out': taken from the run disk, nothing downloaded."
+DOWNLOADED = "input 'out': downloaded to the run disk."
+
+
+def said(capsys):
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("input '")]
+
+
+def test_an_input_found_on_the_run_disk_is_said_so(disk, monkeypatch, lake, capsys):
+    result = produce(monkeypatch, lake)
+    capsys.readouterr()
+    consume(monkeypatch, lake, result)
+    assert said(capsys) == [TAKEN] and downloads(lake) == []
+
+
+def test_an_input_downloaded_to_the_run_disk_is_said_so(disk, monkeypatch, lake, capsys):
+    result = produce(monkeypatch, lake)
+    shutil.rmtree(disk / "cache")
+    capsys.readouterr()
+    consume(monkeypatch, lake, result)
+    assert said(capsys) == [DOWNLOADED] and len(downloads(lake)) == len(FILES)
+
+
+def test_without_a_run_disk_nothing_is_said_of_an_input(monkeypatch, lake, capsys):
+    result = produce(monkeypatch, lake)
+    capsys.readouterr()
+    consume(monkeypatch, lake, result)                                   # downloaded
+    consume(monkeypatch, lake, result)                                   # found in the cache
+    assert capsys.readouterr().out == ""
+
+
+def test_nothing_is_said_of_a_cache_that_is_not_on_the_run_disk(disk, tmp_path, monkeypatch, lake, capsys):
+    monkeypatch.setenv("KUBECORE_CACHE_DIR", str(tmp_path / "cache"))
+    result = produce(monkeypatch, lake)
+    capsys.readouterr()
+    consume(monkeypatch, lake, result)
+    consume(monkeypatch, lake, result)
+    assert said(capsys) == []
+
+
+@pytest.mark.parametrize("record", [{}, {"layout": "raw"}], ids=["no layout", "layout"])
+def test_nothing_is_said_of_a_staged_copy(disk, tmp_path, monkeypatch, lake, capsys, record):
+    result = produce(monkeypatch, lake)
+    staged = tmp_path / "staged" / "out"
+    write(staged, FILES)
+    local.staged_marker(staged).write_text(json.dumps(
+        {"repo": DATASET, "commit": result["writes"][0]["commit"], "full": True, **record}))
+    monkeypatch.setenv("KAOS_STAGED_ROOT", str(tmp_path / "staged"))
+    capsys.readouterr()
+    assert consume(monkeypatch, lake, result) == staged and said(capsys) == []

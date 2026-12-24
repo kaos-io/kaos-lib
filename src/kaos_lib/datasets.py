@@ -455,8 +455,14 @@ def materialize(ref: DatasetRef, dest=None, layout=None,
     download the whole tree) downloads one folder. A shared reference (``<owner>/dataset-x@v1``) is read from
     the owner's lakeFS and cached apart.
     """
+    return _materialize(ref, dest, layout, client, commit, prefix, fmt_name)[0]
+
+
+def _materialize(ref: DatasetRef, dest=None, layout=None, client: Optional[LakeFS] = None,
+                 commit: Optional[str] = None, prefix: Optional[str] = None, fmt_name: Optional[str] = None) -> tuple:
+    """``materialize``, and whether anything was downloaded."""
     from . import layouts
     ref, c = source(ref, client)
     layout = layout or fmt_name
     lay = layouts.load(layout if layout else layout_of(ref.repo, c), c)
-    return lay.materialize(ref, dest, c, commit, prefix=prefix)
+    return lay._materialize(ref, dest, c, commit, prefix)

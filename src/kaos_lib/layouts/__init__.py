@@ -187,6 +187,10 @@ class Layout:
         folder under KAOS_STAGED_ROOT) is used in place. ``prefix`` (one folder, stripped) works only for layouts that download the
         whole tree with no materialize hook. A shared reference (``<owner>/dataset-x@v1``) is read from the owner.
         """
+        return self._materialize(ref, dest, client, commit, prefix)[0]
+
+    def _materialize(self, ref, dest, client, commit, prefix) -> tuple:
+        """``materialize``, and whether anything was downloaded."""
         entry = self._hook_fn("materialize")
         if prefix and (self.include or entry):
             raise DatasetError(f"prefix= only works with layouts that download the whole tree (raw); "
@@ -211,7 +215,7 @@ class Layout:
         entry = self.entry_of(data, target)
         if data == target:
             local.restamp(target, fetched, entry)
-        return entry
+        return entry, fetched
 
     def entry_of(self, data: pathlib.Path, target: pathlib.Path) -> pathlib.Path:
         """The entry of a copy that is already on disk in ``data``: the hook's (written into ``target``), or ``data``."""
