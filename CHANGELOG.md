@@ -19,6 +19,13 @@ template.** Nothing in kaos-lib converts an old app.
     is not possible, the step prints one warning and still succeeds, and the next step downloads as before.
   - `step.input(name)` of a dataset says where it came from: `input '<name>': taken from the run disk, nothing downloaded.` or
     `input '<name>': downloaded to the run disk.`
+  - The result of a step also reports it (PRD novelcore/kaos#3183 AC-35; internal, nothing to change in your code), so the
+    platform can show for each hand-over whether the output was taken from the disk or downloaded. On a run with a run disk,
+    the result has `inputs`, one entry for each input the step asked for (dataset, model or artifact), by its name:
+    `{"source": "run-disk"}` or `{"source": "download", "to": "run-disk"}` (`"to": "machine"` for the machine's own disk), with
+    `bytes` when the copy's record says its size. Without a run disk, and in an HPC (Slurm) job, the result is what it always was.
+    The record a later run reuses is kept without `inputs`. The two lines above are
+    unchanged.
   - The folder `step.input(name)` returns is read-only, as it always was. On the run disk its files can be hard links to the
     files of the step that made them, so a change in one is a change in both. Use `writable=True` to change files.
   - A step that starts removes half-finished downloads in which nothing changed for 10 minutes.

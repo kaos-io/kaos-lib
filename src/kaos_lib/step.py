@@ -42,6 +42,8 @@ ENV = runtime.STEP_CONTEXT_ENV
 VERSION = 1                         # of the context and of the result
 CONTEXT_CAP = 96 * 1024             # the most a context may cost (lock.cost)
 RESULT_CAP = 8 * 1024               # the most a result may cost
+INPUTS_CAP = 6 * 1024               # the most a result may cost with ``inputs`` in it: over that, ``inputs`` is left out
+SLURM_JOB_ENV = "SLURM_JOB_ID"      # set by Slurm in every job
 MATRIX_VALUES_CAP = 16 * 1024       # the most the ``values`` of all items of a matrix step may cost together
 MATRIX_INT_LIMIT = 2 ** 53             # a whole number in an item's result may not be larger (the next step gets it as a float)
 MATRIX_MAX_ITEMS = 32               # the most items (combinations) a matrix step runs
@@ -304,6 +306,7 @@ class _Running:
         self.scratch = None          # the folder step.workdir() gave
         self.copies: dict = {}       # input name -> its writable copy
         self.checks: dict = {}       # produce name -> (layout, min_files)
+        self.sources: dict = {}      # input name -> where it came from, on a run with a run disk (``inputs`` of the result)
         self.done = False
         self.pid = os.getpid()
         self.undo = None             # sys.exit, sys.excepthook and atexit.register as they were
@@ -519,7 +522,41 @@ def _dataset(run: _Running, datasets, name: str, read: lock.Read) -> pathlib.Pat
         if not staged and rundisk.on_disk(local.cache_dir(read.repo, read.commit, owner=read.owner)):
             how = "downloaded to the run disk" if fetched else "taken from the run disk, nothing downloaded"
             print(f"input '{name}': {how}.", flush=True)
+        if not staged:
+            _came_from(run, name, local.cache_dir(read.repo, read.commit, owner=read.owner), fetched)
     return entry if entry.is_dir() else entry.parent
+
+
+def _on_hpc() -> bool:
+    """Whether the step runs as an HPC (Slurm) job: its inputs are staged beside it (``$KAOS_STAGED_ROOT``, which a
+    local run sets as well), or Slurm says so (``$SLURM_JOB_ID``)."""
+    return bool(os.environ.get(local.STAGED_ENV) or os.environ.get(SLURM_JOB_ENV))
+
+
+def _came_from(run: _Running, key: str, copy: pathlib.Path, fetched: bool) -> None:
+    """Note where the input ``key`` came from, for ``inputs`` of the result: ``run-disk`` (its copy was on the run
+    disk, nothing was downloaded) or ``download`` (``to`` the ``run-disk`` or the ``machine``'s own disk). Only on a run
+    with a run disk, and only the first time the input is asked for: asked again, it is there because of the first
+    time. A copy found on the machine's own disk is neither, and nothing is noted. ``bytes`` is what the copy's marker
+    says it holds; it is left out when the marker does not say. Never on an HPC (Slurm) job (``_on_hpc``): what reads
+    the result there refuses a field it does not know, after the step's work is done. Never fails the step: whatever
+    goes wrong, nothing is noted."""
+    try:
+        if key in run.sources or rundisk.run_disk() is None or _on_hpc():
+            return
+        on_disk = rundisk.on_disk(copy)
+        if not fetched and not on_disk:
+            return
+        source = {"source": "download", "to": "run-disk" if on_disk else "machine"} if fetched else {"source": "run-disk"}
+        try:
+            size = json.loads(local.marker_file(copy).read_text()).get("bytes")
+        except (OSError, ValueError, AttributeError):
+            size = None
+        if type(size) is int and size >= 0:
+            source["bytes"] = size
+        run.sources[key] = source
+    except Exception:  # noqa: BLE001 - the input is there: saying where it came from must not fail the step
+        pass
 
 
 def _kept_and_changed(step: Step, name: str, repo: str, commit: str, owner: Optional[str] = None) -> None:
@@ -575,9 +612,11 @@ def _artifact(run: _Running, name: str, write: lock.Write, item: Optional[int] =
     _kept_and_changed(step, name, write.repo, write.commit)
     prefix = _item_prefix(write.path or run_prefix(step.experiment, step.run, name), item)
     target = local.cache_dir(write.repo, write.commit, prefix)
-    if not local.marker_matches(target, write.repo, write.commit, prefix):
+    fetched = not local.marker_matches(target, write.repo, write.commit, prefix)
+    if fetched:
         local.fetch(run.client, write.repo, write.commit, [prefix], target, prefix, strip=prefix,
                     empty_message=f"input '{name}': {write.repo} holds no files under {prefix} at {write.commit}.")
+    _came_from(run, name if item is None else f"{name}.{item}", target, fetched)
     return target
 
 
@@ -758,6 +797,18 @@ def _result(values: dict, writes: list, mlflow_run: Optional[str] = None) -> dic
     return body
 
 
+def _with_inputs(run: _Running, body: dict) -> str:
+    """The result as it is written: ``body``, and ``inputs`` (where each input came from, ``_came_from``) when the run
+    has a run disk and an input was asked for. A result without it is what it always was. ``inputs`` is left out
+    whole when the result would cost more than ``INPUTS_CAP`` with it, which leaves room below ``RESULT_CAP``: it
+    never fails a step, here or where the result is read. Never on an HPC (Slurm) job (``_came_from``)."""
+    if run.sources and not _on_hpc():
+        text = lock.wire({**body, "inputs": run.sources})
+        if lock.cost(text) <= INPUTS_CAP:
+            return text
+    return lock.wire(body)
+
+
 def _mlflow_run() -> Optional[str]:
     """The step's MLflow run id (the active run, else the last one it ended), or None. Never fails the step."""
     frameworks = sys.modules.get("kaos_lib.frameworks")          # only a step that used MLflow has a run
@@ -838,7 +889,9 @@ def result(**values) -> None:
     _sized(_result(values, [lock.Write(p.name, p.type, p.repo, "0" * 64) for p in produces], run.mlflow_run))
     for write in _save(run):
         lock.current().wrote(write)
-    text = _sized(_result(values, lock.current().writes, run.mlflow_run))
+    body = _result(values, lock.current().writes, run.mlflow_run)
+    _sized(body)
+    text = _with_inputs(run, body)
     _ledger_on_mlflow()
     target = _work(RESULT_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -861,7 +914,7 @@ def skip(reason: str) -> None:
         _fail("step.skip() needs the reason, as text, for example step.skip('the verdict is not good enough to publish').")
     if len(reason) > SKIP_REASON_MAX:
         _fail(f"the reason of step.skip() has {len(reason)} characters; the limit is {SKIP_REASON_MAX}. Say it shorter.")
-    text = lock.wire({"version": VERSION, "status": "skipped", "reason": reason})
+    text = _with_inputs(run, {"version": VERSION, "status": "skipped", "reason": reason})
     target = _work(RESULT_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".part")
@@ -874,7 +927,7 @@ def skip(reason: str) -> None:
 
 
 def _record(run: _Running, text: str) -> None:
-    """Keep the result just handed on as ``kaos-runs/<run>/<step>.json`` of the app's outputs repository, so that a later run
+    """Keep the result just handed on (without ``inputs``) as ``kaos-runs/<run>/<step>.json`` of the app's outputs repository, so that a later run
     can start from the next step and take this result as it is (``kaos_lib.record``). The record says whose it is (the app, the
     run, the run's instance and the step) around the exact result. Call ``step.result()`` last: what the step does after it is
     not part of the record. Best effort: a record that cannot be
@@ -884,8 +937,10 @@ def _record(run: _Running, text: str) -> None:
         return
     try:
         step = run.step
+        kept = json.loads(text)
+        kept.pop("inputs", None)     # where this run's inputs came from is not a later run's: a run that reuses the step
         body = lock.wire({"version": 1, "app": step.app, "run": step.run, "instance": step.instance, "step": step.step,
-                          "result": json.loads(text)})
+                          "result": kept})     # takes the record as its result, and downloaded or took nothing itself
         record.write(run.client, step.app, step.run, step.step, body)
     except Exception as exc:  # noqa: BLE001 - whatever goes wrong here must not fail a step that has its result
         print(f"WARNING: the result of step '{run.step.step}' could not be saved for a later run to reuse "
