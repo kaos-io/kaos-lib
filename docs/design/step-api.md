@@ -170,6 +170,22 @@ byte for byte against every `.wire` fixture. Shown here indented for reading:
 - The file is at most 32 KiB (32,768 bytes of the wire form). Larger is refused, naming the size and the largest
   value. A large hand-over is an artifact, not a value.
 - The path is the same on a pod and in a Slurm job. kaos-lib writes nowhere else.
+- **`inputs`, on a run with a run disk** (PRD novelcore/kaos#3183 AC-35). When `$KAOS_RUN_DISK` names a folder and the
+  step asked for an input, the result (an `ok` one and a skipped one) also has `inputs`: one entry for each input, by
+  its name (`<name>.<index>` for an item of a step with `matrix=`), that says where it came from:
+  `{"source": "run-disk"}` (its copy was on the run disk, nothing was downloaded) or
+  `{"source": "download", "to": "run-disk"}` (`"to": "machine"` when the copy went to the machine's own disk). `bytes`
+  is the size of the copy, from the copy's own record; it is left out when the record does not say. The first time an
+  input is asked for counts. A staged input and a copy found on the machine's own disk have no entry. Without a run
+  disk there is no `inputs` and the result is what it always was. A reader that does not know `inputs` passes over
+  it. `inputs` is left out when the result would be over its limit with it. A step that fails writes no result, so it
+  says nothing.
+
+  ```json
+  {"version": 1, "status": "ok", "values": {}, "reads": [ … ], "writes": [ … ],
+   "inputs": {"dataset": {"source": "run-disk", "bytes": 38654705664},
+              "weights": {"source": "download", "to": "run-disk", "bytes": 52428800}}}
+  ```
 - **The "absent" sentinel.** kaos-lib never writes it. When a step wrote no result (it was skipped by `when=`,
   or it ended without calling `result()`), the platform hands its consumers `{"version": 1, "status": "absent"}`
   in `context.upstream[<step>]`. It is never `{}`. `upstream("x")` on an absent result raises, naming `x`

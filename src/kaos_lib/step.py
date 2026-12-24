@@ -304,6 +304,7 @@ class _Running:
         self.scratch = None          # the folder step.workdir() gave
         self.copies: dict = {}       # input name -> its writable copy
         self.checks: dict = {}       # produce name -> (layout, min_files)
+        self.sources: dict = {}      # input name -> where it came from, on a run with a run disk (``inputs`` of the result)
         self.done = False
         self.pid = os.getpid()
         self.undo = None             # sys.exit, sys.excepthook and atexit.register as they were
@@ -519,7 +520,30 @@ def _dataset(run: _Running, datasets, name: str, read: lock.Read) -> pathlib.Pat
         if not staged and rundisk.on_disk(local.cache_dir(read.repo, read.commit, owner=read.owner)):
             how = "downloaded to the run disk" if fetched else "taken from the run disk, nothing downloaded"
             print(f"input '{name}': {how}.", flush=True)
+        if not staged:
+            _came_from(run, name, local.cache_dir(read.repo, read.commit, owner=read.owner), fetched)
     return entry if entry.is_dir() else entry.parent
+
+
+def _came_from(run: _Running, key: str, copy: pathlib.Path, fetched: bool) -> None:
+    """Note where the input ``key`` came from, for ``inputs`` of the result: ``run-disk`` (its copy was on the run
+    disk, nothing was downloaded) or ``download`` (``to`` the ``run-disk`` or the ``machine``'s own disk). Only on a run
+    with a run disk, and only the first time the input is asked for: asked again, it is there because of the first
+    time. A copy found on the machine's own disk is neither, and nothing is noted. ``bytes`` is what the copy's marker
+    says it holds; it is left out when the marker does not say. Never fails the step."""
+    if key in run.sources or rundisk.run_disk() is None:
+        return
+    on_disk = rundisk.on_disk(copy)
+    if not fetched and not on_disk:
+        return
+    source = {"source": "download", "to": "run-disk" if on_disk else "machine"} if fetched else {"source": "run-disk"}
+    try:
+        size = json.loads(local.marker_file(copy).read_text()).get("bytes")
+    except (OSError, ValueError, AttributeError):
+        size = None
+    if type(size) is int and size >= 0:
+        source["bytes"] = size
+    run.sources[key] = source
 
 
 def _kept_and_changed(step: Step, name: str, repo: str, commit: str, owner: Optional[str] = None) -> None:
@@ -575,9 +599,11 @@ def _artifact(run: _Running, name: str, write: lock.Write, item: Optional[int] =
     _kept_and_changed(step, name, write.repo, write.commit)
     prefix = _item_prefix(write.path or run_prefix(step.experiment, step.run, name), item)
     target = local.cache_dir(write.repo, write.commit, prefix)
-    if not local.marker_matches(target, write.repo, write.commit, prefix):
+    fetched = not local.marker_matches(target, write.repo, write.commit, prefix)
+    if fetched:
         local.fetch(run.client, write.repo, write.commit, [prefix], target, prefix, strip=prefix,
                     empty_message=f"input '{name}': {write.repo} holds no files under {prefix} at {write.commit}.")
+    _came_from(run, name if item is None else f"{name}.{item}", target, fetched)
     return target
 
 
@@ -758,6 +784,17 @@ def _result(values: dict, writes: list, mlflow_run: Optional[str] = None) -> dic
     return body
 
 
+def _with_inputs(run: _Running, body: dict) -> str:
+    """The result as it is written: ``body``, and ``inputs`` (where each input came from, ``_came_from``) when the run
+    has a run disk and an input was asked for. A result without it is what it always was. ``inputs`` is left out
+    when the result would cost more than ``RESULT_CAP`` with it: it never fails a step."""
+    if run.sources:
+        text = lock.wire({**body, "inputs": run.sources})
+        if lock.cost(text) <= RESULT_CAP:
+            return text
+    return lock.wire(body)
+
+
 def _mlflow_run() -> Optional[str]:
     """The step's MLflow run id (the active run, else the last one it ended), or None. Never fails the step."""
     frameworks = sys.modules.get("kaos_lib.frameworks")          # only a step that used MLflow has a run
@@ -838,7 +875,9 @@ def result(**values) -> None:
     _sized(_result(values, [lock.Write(p.name, p.type, p.repo, "0" * 64) for p in produces], run.mlflow_run))
     for write in _save(run):
         lock.current().wrote(write)
-    text = _sized(_result(values, lock.current().writes, run.mlflow_run))
+    body = _result(values, lock.current().writes, run.mlflow_run)
+    _sized(body)
+    text = _with_inputs(run, body)
     _ledger_on_mlflow()
     target = _work(RESULT_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -861,7 +900,7 @@ def skip(reason: str) -> None:
         _fail("step.skip() needs the reason, as text, for example step.skip('the verdict is not good enough to publish').")
     if len(reason) > SKIP_REASON_MAX:
         _fail(f"the reason of step.skip() has {len(reason)} characters; the limit is {SKIP_REASON_MAX}. Say it shorter.")
-    text = lock.wire({"version": VERSION, "status": "skipped", "reason": reason})
+    text = _with_inputs(run, {"version": VERSION, "status": "skipped", "reason": reason})
     target = _work(RESULT_FILE)
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".part")
