@@ -525,12 +525,16 @@ def test_a_download_that_fills_the_disk_is_told_after_its_half_copy_is_removed(t
     assert gate or failed.value.filename is None                  # without a run disk the error is as it was
 
 
-def run_full(tmp_path, file):
-    """A step in its own process that finds no space for ``file``: exit code and stderr."""
+def result_file(tmp_path):
+    return tmp_path / "work" / "output" / "kaos-result.json"
+
+
+def run_full(tmp_path, file, before=""):
+    """A step in its own process that finds no space for ``file``, after the lines ``before``: exit code and stderr."""
     script = tmp_path / "entry.py"
-    script.write_text("import errno\nfrom kaos_lib import step\nstep.WORK = %r\nstep.RESULT_FILE = %r\nstep.start()\n"
+    script.write_text("import errno, os\nfrom kaos_lib import step\nstep.WORK = %r\nstep.RESULT_FILE = %r\nstep.start()\n%s"
                       "raise OSError(errno.ENOSPC, 'No space left on device', %r)\n"
-                      % (str(tmp_path / "work"), str(tmp_path / "work" / "output" / "kaos-result.json"), str(file)))
+                      % (str(tmp_path / "work"), str(result_file(tmp_path)), before, str(file)))
     env = {**os.environ, "PYTHONPATH": str(pathlib.Path(kaos_lib.__file__).parent.parent),
            step.ENV: lock.wire(context())}
     done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120)
@@ -541,6 +545,68 @@ def test_a_full_run_disk_ends_the_step_with_one_line(disk, tmp_path):
     assert run_full(tmp_path, disk / "x.bin") == (1, "ERROR: " + FULL % disk + "\n")
 
 
+FAILED = '{"version":1,"status":"failed","failure":{"code":"run_disk_full"}}'
+
+
+def test_a_step_that_failed_on_a_full_run_disk_says_so_in_its_result(disk, tmp_path):
+    """The platform reads the cause from the result; the step fails as it did."""
+    assert run_full(tmp_path, disk / "x.bin")[0] == 1
+    assert result_file(tmp_path).read_text() == FAILED
+    assert [p.name for p in result_file(tmp_path).parent.iterdir()] == ["kaos-result.json"]    # no .part left
+
+
+def full_in_this_process(disk):
+    sys.excepthook(OSError, no_space(disk / "x.bin"), None)
+
+
+def test_the_result_of_a_full_run_disk_has_where_the_inputs_came_from_and_no_record(disk, tmp_path, monkeypatch, capsys):
+    begin(monkeypatch)
+    monkeypatch.setattr(step, "_record", lambda *args: pytest.fail("a failed step is not reusable"))
+    step._running.sources["raw"] = {"source": "run-disk", "bytes": 6}
+    full_in_this_process(disk)
+    assert json.loads(result_file(tmp_path).read_text()) == {**json.loads(FAILED),
+                                                             "inputs": {"raw": {"source": "run-disk", "bytes": 6}}}
+    assert capsys.readouterr().err == "ERROR: " + FULL % disk + "\n"
+    assert not step._running.done
+
+
+@pytest.mark.parametrize("error", ["OSError(errno.EACCES, 'Permission denied', 'x')", "step.StepError('no')"])
+def test_a_step_that_failed_for_another_reason_writes_no_result(disk, tmp_path, error):
+    assert run_full(tmp_path, disk / "x.bin", before=f"raise {error}\n")[0] == 1
+    assert not result_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_a_full_disk_that_is_not_the_run_disk_writes_no_result(tmp_path, monkeypatch, gate):
+    if gate:
+        (tmp_path / "disk").mkdir()
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    assert run_full(tmp_path, tmp_path / "work" / "x.bin")[0] == 1
+    assert not result_file(tmp_path).exists()
+
+
+def test_a_result_already_handed_on_stays_when_the_run_disk_is_full_after_it(disk, tmp_path, monkeypatch):
+    begin(monkeypatch, produces=())
+    monkeypatch.setattr(step, "_record", lambda *args: None)
+    step.result(rows=1)
+    before = result_file(tmp_path).read_text()
+    full_in_this_process(disk)
+    assert result_file(tmp_path).read_text() == before and json.loads(before)["status"] == "ok"
+
+
+def test_a_result_that_cannot_be_written_changes_nothing_of_the_failure(disk, tmp_path):
+    (tmp_path / "work").write_text("a file where the folder should be")
+    assert run_full(tmp_path, disk / "x.bin") == (1, "ERROR: " + FULL % disk + "\n")
+
+
+def test_a_forked_child_that_fails_does_not_write_the_result_of_the_step(disk, tmp_path):
+    """The child has the hook too, and the step may go on without it."""
+    child = "pid = os.fork()\nif pid:\n    os.waitpid(pid, 0)\n    os._exit(7)\n"
+    code, err = run_full(tmp_path, disk / "x.bin", before=child)
+    assert (code, err) == (7, "ERROR: " + FULL % disk + "\n")
+    assert not result_file(tmp_path).exists()
+
+
 @pytest.mark.parametrize("gate", [False, True])
 def test_a_full_disk_that_is_not_the_run_disk_is_the_error_it_was(tmp_path, monkeypatch, gate):
     if gate:
@@ -548,3 +614,106 @@ def test_a_full_disk_that_is_not_the_run_disk_is_the_error_it_was(tmp_path, monk
         monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
     code, err = run_full(tmp_path, tmp_path / "work" / "x.bin")
     assert code == 1 and "Traceback" in err and "No space left on device" in err and "run disk full" not in err
+
+
+OK = '{"version":1,"status":"ok","values":{},"reads":[],"writes":[]}'
+
+
+def test_a_result_another_process_of_the_step_handed_on_stays_as_it_is(disk, tmp_path):
+    result_file(tmp_path).parent.mkdir(parents=True)
+    result_file(tmp_path).write_text(OK)
+    assert run_full(tmp_path, disk / "x.bin") == (1, "ERROR: " + FULL % disk + "\n")
+    assert result_file(tmp_path).read_text() == OK
+    assert [p.name for p in result_file(tmp_path).parent.iterdir()] == ["kaos-result.json"]
+
+
+def test_a_result_handed_on_while_the_failure_is_being_written_stays(disk, tmp_path, monkeypatch):
+    """It comes after the look for a result and before the file gets its name."""
+    begin(monkeypatch)
+    real = os.link
+
+    def link(src, dst):
+        pathlib.Path(dst).write_text(OK)
+        real(src, dst)
+
+    monkeypatch.setattr(os, "link", link)
+    full_in_this_process(disk)
+    assert result_file(tmp_path).read_text() == OK
+    assert [p.name for p in result_file(tmp_path).parent.iterdir()] == ["kaos-result.json"]
+
+
+@pytest.mark.parametrize("there", [False, True])
+def test_where_a_file_cannot_be_linked_the_failure_is_written_unless_a_result_is_there(disk, tmp_path, monkeypatch, there):
+    begin(monkeypatch)
+
+    def link(src, dst):
+        if there:
+            pathlib.Path(dst).write_text(OK)
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", link)
+    full_in_this_process(disk)
+    assert result_file(tmp_path).read_text() == (OK if there else FAILED)
+    assert [p.name for p in result_file(tmp_path).parent.iterdir()] == ["kaos-result.json"]
+
+
+def test_a_write_that_fails_leaves_no_half_written_file(disk, tmp_path, monkeypatch):
+    begin(monkeypatch, produces=())
+
+    def half(path, text, **kwargs):
+        path.write_bytes(b"{")
+        raise no_space(path)
+
+    monkeypatch.setattr(pathlib.Path, "write_text", half)
+    full_in_this_process(disk)
+    assert list(result_file(tmp_path).parent.iterdir()) == []
+    with pytest.raises(OSError, match="No space left"):
+        step.result()
+    assert list(result_file(tmp_path).parent.iterdir()) == []
+
+
+WRAPPED = {"from": "raise RuntimeError('not saved') from exc", "context": "raise RuntimeError('not saved')",
+           "two deep": "try:\n        raise ValueError('x') from exc\n    except ValueError:\n"
+                       "        raise RuntimeError('not saved')"}
+
+
+def run_wrapped(tmp_path, file, raising):
+    return run_full(tmp_path, file, before="try:\n    raise OSError(errno.ENOSPC, 'No space left on device', %r)\n"
+                                           "except OSError as exc:\n    %s\n" % (str(file), raising))
+
+
+@pytest.mark.parametrize("raising", WRAPPED.values(), ids=WRAPPED)
+def test_an_error_that_wraps_the_full_run_disk_is_shown_whole_and_then_its_cause(disk, tmp_path, raising):
+    code, err = run_wrapped(tmp_path, disk / "x.bin", raising)
+    assert code == 1 and err.startswith("Traceback")
+    assert err.endswith("RuntimeError: not saved\nERROR: " + FULL % disk + "\n") and err.count("run disk full") == 1
+    assert result_file(tmp_path).read_text() == FAILED
+
+
+def test_an_error_of_kaos_lib_that_wraps_the_full_run_disk_keeps_its_line(disk, tmp_path):
+    code, err = run_wrapped(tmp_path, disk / "x.bin", "raise step.StepError('not saved') from exc")
+    assert code == 1 and err.startswith("ERROR: not saved\n  at ") and "Traceback" not in err
+    assert err.endswith("\nERROR: " + FULL % disk + "\n")
+    assert result_file(tmp_path).read_text() == FAILED
+
+
+@pytest.mark.parametrize("where, raising", [("disk", "raise RuntimeError('not saved') from None"),
+                                            ("work", WRAPPED["from"])], ids=["from None", "another disk"])
+def test_a_wrapped_error_that_does_not_say_the_run_disk_is_full_is_the_error_it_was(disk, tmp_path, where, raising):
+    code, err = run_wrapped(tmp_path, tmp_path / where / "x.bin", raising)
+    assert code == 1 and err.endswith("RuntimeError: not saved\n") and "run disk full" not in err
+    assert not result_file(tmp_path).exists()
+
+
+def test_the_chain_of_an_error_is_followed_ten_deep_and_never_in_a_circle(disk, free):
+    a, b = RuntimeError("a"), RuntimeError("b")
+    a.__cause__, b.__cause__ = b, a
+    assert rundisk.chained_full_disk_error(a) is None
+    exc = no_space(disk / "x.bin")
+    for _ in range(10):
+        top = RuntimeError("wrapped")
+        top.__cause__, exc = exc, top
+    assert str(rundisk.chained_full_disk_error(exc)) == FULL % disk
+    top = RuntimeError("one more")
+    top.__cause__ = exc
+    assert rundisk.chained_full_disk_error(top) is None
