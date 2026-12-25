@@ -29,6 +29,7 @@ import pathlib
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import traceback
 from dataclasses import dataclass, field
@@ -579,21 +580,75 @@ def _kept_and_changed(step: Step, name: str, repo: str, commit: str, owner: Opti
           "again.")
 
 
+_VIEW_TMP = ".kaos-view-"
+
+
 def _view_of(data: pathlib.Path, entry: pathlib.Path) -> None:
     """A staged copy is read-only, so a layout writes its entry file (yolo: ``data.yaml``) into another folder and
-    ``input()`` returns that folder. Every other top-level name of the copy is linked into it, so a path below the
-    input (``step.input("dataset") / "images"``) is there beside an HPC (Slurm) job as it is on a pod."""
+    ``input()`` returns that folder. Every other top-level name of the copy is put into it, so a path below the
+    input (``step.input("dataset") / "images"``) is there beside an HPC (Slurm) job as it is on a pod.
+
+    The folder holds no symlinked folder: a step that walks it (``Path.rglob``, ``glob("**")``, ``os.walk``) does not
+    follow one, and saw only the entry file. Each folder of the copy is a real folder here, and each file a hard
+    link to the copy's file (no bytes copied), or a symlink to it where a hard link cannot be made (another file
+    system, a file not ours). A folder is put in place whole, so steps of several jobs sharing it never see it half
+    made; a symlinked folder an older kaos-lib left here is replaced."""
     folder = entry.parent
     if not entry.is_file() or folder.resolve() == data.resolve():
         return
     for child in data.iterdir():
         link = folder / child.name
-        if child.name == entry.name or link.is_symlink() or link.exists():
+        if child.name == entry.name or child.name.startswith(_VIEW_TMP):
             continue
+        if child.is_dir():
+            if not (link.is_dir() and not link.is_symlink()):
+                _tree_view(child, link)
+        elif not (link.is_symlink() or link.exists()):
+            try:
+                _file_view(child, link)
+            except FileExistsError:      # another process of the step made it in the meantime
+                pass
+
+
+def _file_view(source: pathlib.Path, link: pathlib.Path) -> None:
+    try:
+        os.link(source, link)
+    except FileExistsError:
+        raise
+    except OSError:                  # another file system, or a file a hard link may not be made to
+        os.symlink(os.path.abspath(source), link)
+
+
+def _tree_view(source: pathlib.Path, link: pathlib.Path) -> None:
+    """``link``: a real folder holding what the folder ``source`` holds, files linked (``_file_view``). Built beside
+    it under a hidden name and renamed into place."""
+    tmp = pathlib.Path(tempfile.mkdtemp(dir=link.parent, prefix=_VIEW_TMP))
+    try:
+        tmp.chmod(0o755)                 # a folder like the others, not mkdtemp's owner-only one
+        seen = set()
+        for top, dirs, files in os.walk(source, followlinks=True):
+            real = os.path.realpath(top)
+            if real in seen:             # a folder linked into itself: once is enough
+                dirs[:] = []
+                continue
+            seen.add(real)
+            here = tmp / os.path.relpath(top, source)
+            here.mkdir(exist_ok=True)
+            for name in files:
+                _file_view(pathlib.Path(top) / name, here / name)
+        if link.is_symlink():            # an older kaos-lib linked the folder itself
+            try:
+                link.unlink()
+            except FileNotFoundError:
+                pass
         try:
-            link.symlink_to(child, target_is_directory=child.is_dir())
-        except FileExistsError:      # another process of the step made it in the meantime
-            pass
+            os.rename(tmp, link)
+        except OSError:
+            if not (link.is_dir() and not link.is_symlink()):
+                raise                    # not another process of the step that made it in the meantime
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _item_prefix(prefix: str, index: Optional[int]) -> str:

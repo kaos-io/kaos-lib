@@ -476,6 +476,74 @@ def test_the_input_folder_of_a_staged_yolo_dataset_holds_the_data_as_on_a_pod(mo
     assert step.input("raw") == folder                                 # asked again: the same folder, no error
 
 
+def _staged_yolo(lake, tmp_path, monkeypatch) -> pathlib.Path:
+    staged = tmp_path / "staged" / "raw"
+    for split in ("train", "val"):
+        (staged / "images" / split).mkdir(parents=True)
+        (staged / "labels" / split).mkdir(parents=True)
+        (staged / "images" / split / f"{split}1.jpg").write_bytes(b"i")
+        (staged / "labels" / split / f"{split}1.txt").write_text("0 0.5 0.5 0.1 0.1\n")
+    (staged / "notes.txt").write_text("n")
+    (staged / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\nnames: [x]\n")
+    monkeypatch.setenv("KAOS_STAGED_ROOT", str(tmp_path / "staged"))
+    local.staged_marker(staged).write_text(json.dumps(
+        {"repo": "dataset-raw-images", "commit": lake.commit_of["raw"], "full": True, "layout": "yolo"}))
+    return staged
+
+
+_DATA_FILES = {"data.yaml", "notes.txt", "images/train/train1.jpg", "images/val/val1.jpg",
+               "labels/train/train1.txt", "labels/val/val1.txt"}
+
+
+def _walked(folder: pathlib.Path) -> dict:
+    """What each usual way of walking a folder finds in it: no symlinked folder is followed."""
+    found = {"rglob": {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()},
+             "glob": {p.relative_to(folder).as_posix() for p in folder.glob("**/*") if p.is_file()},
+             "os.walk": {(pathlib.Path(d) / f).relative_to(folder).as_posix()
+                         for d, _, files in os.walk(folder) for f in files}}
+    return {how: {f for f in files if not f.startswith(".")} for how, files in found.items()}
+
+
+def test_the_input_folder_of_a_staged_yolo_dataset_is_a_normal_folder_every_walk_sees_whole(monkeypatch, lake,
+                                                                                            tmp_path):
+    """A local `kaosctl step run --input <repo>@ref` stages a yolo sample; a step that walks its input with rglob or
+    os.walk saw only data.yaml when images/ and labels/ were symlinked folders, and its output failed its check."""
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    folder = step.input("raw")
+    assert folder != staged
+    assert _walked(folder) == {how: _DATA_FILES for how in ("rglob", "glob", "os.walk")}
+    assert not [p for p in folder.rglob("*") if p.is_dir() and p.is_symlink()]
+    assert (folder / "images" / "train" / "train1.jpg").read_bytes() == b"i"
+    assert (folder / "labels" / "val" / "val1.txt").samefile(staged / "labels" / "val" / "val1.txt")  # linked, not copied
+    assert step.input("raw") == folder and _walked(folder)["os.walk"] == _DATA_FILES       # asked again: the same
+
+
+def test_a_view_made_by_an_older_kaos_lib_with_symlinked_folders_is_made_whole(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    folder = step.input("raw")
+    for name in ("images", "labels"):            # as an older kaos-lib left it in the cache
+        (folder / name).unlink() if (folder / name).is_symlink() else shutil.rmtree(folder / name)
+        (folder / name).symlink_to(staged / name, target_is_directory=True)
+    assert step.input("raw") == folder
+    assert _walked(folder)["os.walk"] == _DATA_FILES
+    assert not (folder / "images").is_symlink() and (staged / "images" / "train" / "train1.jpg").is_file()
+
+
+def test_a_view_falls_back_to_file_links_where_a_hard_link_cannot_be_made(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+
+    def no_link(*_a, **_k):
+        raise OSError(18, "Invalid cross-device link")
+    monkeypatch.setattr(os, "link", no_link)
+    folder = step.input("raw")
+    assert _walked(folder) == {how: _DATA_FILES for how in ("rglob", "glob", "os.walk")}
+    image = folder / "images" / "train" / "train1.jpg"
+    assert image.is_symlink() and image.resolve() == (staged / "images" / "train" / "train1.jpg").resolve()
+
+
 # ----------------------------------------------------------------------------------------------------- upstream
 def test_a_step_that_is_not_upstream(monkeypatch):
     begin(monkeypatch, wire("context-one-upstream"))

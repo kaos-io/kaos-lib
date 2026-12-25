@@ -165,6 +165,12 @@ template.** Nothing in kaos-lib converts an old app.
   is created.
 
 ### Fixed
+- `step.input(name)` of a staged yolo dataset (a local `kaosctl step run --input <repo>@<ref>`, or the staged copy beside an HPC
+  (Slurm) job) is a normal folder that every walk sees whole. It held `images/` and `labels/` as symlinked folders, which
+  `Path.rglob("*")`, `glob("**")` and `os.walk` do not follow, so a step that walked its input saw only `data.yaml`, and its
+  output then failed its check ("output '…' failed its check: it holds N files; at least 2 are needed"). Folders are now real folders and each file is a hard
+  link to the staged file (no bytes are copied), or a symlink to it where a hard link cannot be made. `data.yaml` is still the
+  rewritten one, and a folder an older kaos-lib left with symlinked folders is made whole the next time the input is asked for.
 - An upload no longer holds the file in memory (PRD novelcore/kaos#3183 F-12). A file was built into a form in memory before it
   was sent, sixteen files at a time, so a step that wrote files of about 1 GiB was killed for memory while it saved its
   output. A file is now read from disk while it is sent. An upload that is sent again after a refused key is also sent
