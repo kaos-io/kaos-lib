@@ -694,11 +694,11 @@ def test_a_view_stays_in_the_cache_when_the_staged_root_cannot_be_written(monkey
     begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
     staged = _staged_yolo(lake, tmp_path, monkeypatch)
     monkeypatch.setattr(step, "_device", lambda p: 1 if staged in (p, *p.parents) or p == staged.parent else 2)
-    staged.parent.chmod(0o555)
-    try:
-        folder = step.input("raw")
-    finally:
-        staged.parent.chmod(0o755)
+    # Simulated, not chmod: CI runs the tests as root, who may write a 0o555 folder all the same.
+    real_access = os.access
+    monkeypatch.setattr(step.os, "access", lambda p, mode: False if staged.parent in pathlib.Path(p).parents
+                        else real_access(p, mode))
+    folder = step.input("raw")
     assert staged.parent not in folder.parents
     assert _walked(folder)["os.walk"] == _DATA_FILES
 
