@@ -514,8 +514,7 @@ def _dataset(run: _Running, datasets, name: str, read: lock.Read) -> pathlib.Pat
     staged = local.staged_dir(read.commit, repo=read.repo, owner=read.owner)
     layout = local.staged_info(staged).get("layout") if staged else None
     if layout:     # the copy says which layout it is: nothing to ask lakeFS
-        entry = layouts.load(layout).entry_of(staged, _view_home(staged, read))
-        _view_of(staged, entry)
+        entry = _view(staged, layouts.load(layout), _view_home(staged, read))
         lock.record(read.repo, read.ref, read.commit, read.owner, read.name)
     else:
         if os.environ.get(local.STAGED_ENV) and not staged:
@@ -583,16 +582,19 @@ def _kept_and_changed(step: Step, name: str, repo: str, commit: str, owner: Opti
 
 
 VIEWS_DIR = ".kaos-views"                 # under $KAOS_STAGED_ROOT: views kept beside the staged copies
-VIEW_DONE, VIEW_LOCK, VIEW_TMP = ".kaos-view-complete", ".kaos-view.lock", ".kaos-view-tmp-"   # beside a view
-VIEW_STALE_SECONDS = 3600                 # without a file lock: a build folder untouched this long is left over
+VIEW_TMP = ".tmp-"                        # <key>.tmp-<host>-<pid>-<random>: a view being built, beside the views
+VIEW_LOCK_WAIT = 600                      # seconds a builder waits for another one before it builds too
+VIEW_STALE_SECONDS = 24 * 3600            # a build folder of another host untouched this long is left over
 
 
 def _view_home(staged: pathlib.Path, read: lock.Read) -> pathlib.Path:
-    """Where the view of a staged copy goes: its folder in the dataset cache, unless the cache is on another file
-    system than the copy. Hard links cannot cross file systems, and a symlink for each file would cost the cache
-    one inode per file; the view then goes under ``$KAOS_STAGED_ROOT/.kaos-views/``, beside the copy, when that can
-    be written. When it cannot, the cache is used all the same."""
+    """The folder that holds the views of ``read``'s commit: ``<cache folder of the commit>.kaos-views`` in the
+    dataset cache, unless the cache is on another file system than the staged copy. Hard links cannot cross file
+    systems, and a symlink for each file would cost the cache one inode per file; the views then go under
+    ``$KAOS_STAGED_ROOT/.kaos-views/``, beside the copy, when that can be written. When it cannot, the cache is used
+    all the same."""
     cache = local.cache_dir(read.repo, read.commit, owner=read.owner)
+    cache = cache.with_name(cache.name + VIEWS_DIR)
     if _device(cache) == _device(staged):
         return cache
     beside = staged.parent / VIEWS_DIR / (f"{read.owner}/{read.repo}" if read.owner else read.repo) / read.commit
@@ -613,42 +615,47 @@ def _device(path: pathlib.Path) -> Optional[int]:
     return None
 
 
-def _view_stamp(data: pathlib.Path) -> dict:
-    """What a complete view was made from: the staged copy's folder and its record (``<folder>.kaos-ready``)."""
-    st, ready = os.stat(data), local.staged_marker(data)
+def _view_key(staged: pathlib.Path, layout) -> str:
+    """The name of the view of this staged copy: it differs for each copy (its path, device and inode, and its record
+    ``<folder>.kaos-ready``) and each layout, so two copies of one commit (two apps, two jobs) never share a view."""
+    st, ready = os.stat(staged), local.staged_marker(staged)
     try:
-        record = ready.stat().st_mtime_ns, hashlib.sha256(ready.read_bytes()).hexdigest()
+        record = ready.read_bytes()
     except OSError:
-        record = None, None
-    return {"source": str(data.resolve()), "inode": st.st_ino, "device": st.st_dev, "ready_mtime_ns": record[0],
-            "ready_sha256": record[1]}
+        record = b""
+    ident = "\0".join([str(staged.resolve()), str(st.st_dev), str(st.st_ino), getattr(layout, "name", ""),
+                       hashlib.sha256(record).hexdigest()])
+    return "v-" + hashlib.sha256(ident.encode()).hexdigest()[:24]
 
 
-def _view_done(folder: pathlib.Path, stamp: dict) -> bool:
-    try:
-        return json.loads(folder.with_name(folder.name + VIEW_DONE).read_text()) == stamp
-    except (OSError, ValueError):
-        return False
+def _host() -> str:
+    import socket
+    return re.sub(r"[^A-Za-z0-9.]", "_", socket.gethostname() or "host")
 
 
 class _ViewLock:
-    """An exclusive lock on ``<view>.kaos-view.lock``, beside the view: one process of the step builds the view, the
-    others wait and find it complete. ``held`` is False where no file lock can be had (no ``fcntl``, or the file
-    cannot be made); the build then goes on unlocked."""
+    """An exclusive lock on ``path``, only so that processes of one step do not build the same view twice. It waits
+    at most ``wait`` seconds, and where no file lock can be had (no ``fcntl``, a file system without locks) it is not
+    held at all: a view is right without it."""
 
-    def __init__(self, folder: pathlib.Path):
-        self.path, self.fd, self.held = folder.with_name(folder.name + VIEW_LOCK), None, False
+    def __init__(self, path: pathlib.Path, wait: Optional[float] = None):
+        self.path, self.wait, self.fd = path, VIEW_LOCK_WAIT if wait is None else wait, None
 
     def __enter__(self):
         try:
             import fcntl
             self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
-            self.held = True
+            deadline = time.monotonic() + self.wait
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        break            # waited long enough: build as well
+                    time.sleep(0.1)
         except (ImportError, OSError):
-            if self.fd is not None:
-                os.close(self.fd)
-                self.fd = None
+            pass
         return self
 
     def __exit__(self, *_):
@@ -656,118 +663,111 @@ class _ViewLock:
             os.close(self.fd)            # closing it lets the lock go
 
 
-def _view_of(data: pathlib.Path, entry: pathlib.Path) -> None:
-    """A staged copy is read-only, so a layout writes its entry file (yolo: ``data.yaml``) into another folder and
-    ``input()`` returns that folder. Every other top-level name of the copy is put into it, so a path below the
-    input (``step.input("dataset") / "images"``) is there beside an HPC (Slurm) job as it is on a pod.
+def _view(staged: pathlib.Path, layout, home: pathlib.Path) -> pathlib.Path:
+    """The folder ``input()`` returns for a staged copy with a layout. A staged copy is read-only, so a layout that
+    writes an entry file (yolo: ``data.yaml``) writes it into another folder, the view; every other top-level name of
+    the copy is put into it too, so a path below the input (``step.input("dataset") / "images"``) is there beside an
+    HPC (Slurm) job as it is on a pod. A layout that writes no entry file reads the copy itself.
 
-    The folder holds no symlinked folder: a step that walks it (``Path.rglob``, ``glob("**")``, ``os.walk``) does not
-    follow one, and saw only the entry file. Each folder of the copy is a real folder here, and each file a hard
-    link to the copy's file (no bytes copied), or a symlink to it where a hard link cannot be made (a file not
-    ours). Nothing of kaos-lib's own is in the folder: each folder is built beside it (``<view>.kaos-view-tmp-*``)
-    and renamed in, under a lock beside it, and ``<view>.kaos-view-complete``, written last, says the view is whole.
-    A view without it (half made, or made by an older kaos-lib with symlinked folders) is made again."""
-    folder = entry.parent
-    if not entry.is_file() or folder.resolve() == data.resolve():
-        return
-    stamp = _view_stamp(data)
-    if _view_done(folder, stamp):
-        return
-    with _ViewLock(folder) as held:
-        if _view_done(folder, stamp):    # another process of the step made it while this one waited
-            return
-        _sweep_view_builds(folder, everything=held.held)
-        downloaded = local.marker_file(folder).exists()   # a whole download of the commit lives here: keep its folders
-        for child in data.iterdir():
-            link = folder / child.name
-            if child.name == entry.name:
-                continue
-            if child.is_dir():
-                if downloaded and link.is_dir() and not link.is_symlink():
+    The view holds no symlinked folder: a step that walks it (``Path.rglob``, ``glob("**")``, ``os.walk``) does not
+    follow one. Each folder of the copy is a real folder, each file a hard link to the copy's file (no bytes copied),
+    or a symlink to it where a hard link cannot be made. A view is built whole in ``<key>.tmp-<host>-<pid>-<random>``
+    beside it and put in place by one rename to ``<key>`` (``_view_key``); a view that is there is whole, and is never
+    changed, moved or removed. When two processes build it at once, the one that renames second removes its own
+    build and takes the other's. A lock beside the views only spares the second build."""
+    key = _view_key(staged, layout)
+    view = home / key
+    if view.is_dir():
+        return view
+    home.mkdir(parents=True, exist_ok=True)
+    with _ViewLock(home / (key + ".lock")):
+        if view.is_dir():                # built by another process while this one waited
+            return view
+        _sweep_view_builds(home)
+        tmp = home / f"{key}{VIEW_TMP}{_host()}-{os.getpid()}-{os.urandom(4).hex()}"
+        tmp.mkdir()
+        try:
+            entry = pathlib.Path(layout.entry_of(staged, tmp))
+            if entry.parent != tmp:      # the layout writes no entry file: the copy itself is read
+                return entry if entry.is_dir() else entry.parent
+            for child in staged.iterdir():
+                if child.name == entry.name:
                     continue
-                _tree_view(child, link)
-            elif not (link.is_symlink() or link.exists()):
-                try:
-                    _file_view(child, link)
-                except FileExistsError:  # made in the meantime by a process that holds no lock
-                    pass
-        done = folder.with_name(folder.name + VIEW_DONE)
-        fd, tmp = tempfile.mkstemp(dir=folder.parent, prefix=done.name + ".")
-        try:
-            with os.fdopen(fd, "w") as f:
-                json.dump(stamp, f)
-            os.replace(tmp, done)
-        except BaseException:
-            pathlib.Path(tmp).unlink(missing_ok=True)
-            raise
+                if child.is_dir():
+                    _tree_view(child, tmp / child.name)
+                else:
+                    _file_view(child, tmp / child.name)
+            tmp.chmod(0o755)
+            try:
+                os.rename(tmp, view)
+            except OSError:
+                if not view.is_dir():
+                    raise                # not another process that put its view there first
+        finally:
+            if tmp.is_dir() and not tmp.is_symlink():
+                shutil.rmtree(tmp, ignore_errors=True)
+    return view
 
 
-def _sweep_view_builds(folder: pathlib.Path, everything: bool) -> None:
-    """Remove the build folders a killed process left beside the view: all of them while the lock is held (no other
-    build is going on), else those untouched for ``VIEW_STALE_SECONDS``. Also any ``.kaos-view-*`` inside the view,
-    where an unreleased build of this view once made its build folders."""
-    now = time.time()
-    found = list(folder.parent.glob(folder.name + VIEW_TMP + "*")) + list(folder.glob(".kaos-view-*"))
-    for path in found:
+def _sweep_view_builds(home: pathlib.Path, now: Optional[float] = None) -> None:
+    """Remove the build folders (``<key>.tmp-<host>-<pid>-<random>``) a killed process left: those of this host whose
+    process is gone, and any untouched for ``VIEW_STALE_SECONDS``. A view (``<key>``) is never removed."""
+    now = time.time() if now is None else now
+    host = _host()
+    for path in home.glob("*" + VIEW_TMP + "*"):
         try:
-            if everything or now - path.lstat().st_mtime > VIEW_STALE_SECONDS:
-                _remove_built(path)
+            if path.is_symlink() or not path.is_dir():
+                continue
+            parts = path.name.split(VIEW_TMP, 1)[1].rsplit("-", 2)
+            mine = len(parts) == 3 and parts[0] == host and parts[1].isdigit()
+            if (mine and not _alive(int(parts[1]))) or now - _last_touched(path) > VIEW_STALE_SECONDS:
+                shutil.rmtree(path, ignore_errors=True)
         except OSError:
             pass
 
 
-def _remove_built(path: pathlib.Path) -> None:
-    """Remove a folder of the view, or a link: never what a link points to."""
-    if path.is_symlink() or not path.is_dir():
-        path.unlink(missing_ok=True)
-    else:
-        shutil.rmtree(path, ignore_errors=True)
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:                      # there, and not ours
+        return True
+    return True
+
+
+def _last_touched(path: pathlib.Path) -> float:
+    """The latest change in a build folder: of it, and of the folders and files below it."""
+    latest = path.lstat().st_mtime
+    for top, dirs, files in os.walk(path):
+        for name in dirs + files:
+            try:
+                latest = max(latest, os.lstat(os.path.join(top, name)).st_mtime)
+            except OSError:
+                pass
+    return latest
 
 
 def _file_view(source: pathlib.Path, link: pathlib.Path) -> None:
     try:
         os.link(source, link)
-    except FileExistsError:
-        raise
     except OSError:                  # another file system, or a file a hard link may not be made to
         os.symlink(os.path.abspath(source), link)
 
 
-def _tree_view(source: pathlib.Path, link: pathlib.Path) -> None:
-    """``link``: a real folder holding what the folder ``source`` holds, files linked (``_file_view``). Built beside
-    the view (``<view>.kaos-view-tmp-*``), so a walk of the view never meets it half made, then renamed in; what was
-    at ``link`` (an older view's symlinked folder, or a folder of a view not marked complete) is moved aside first
-    and removed after."""
-    folder = link.parent
-    tmp = pathlib.Path(tempfile.mkdtemp(dir=folder.parent, prefix=folder.name + VIEW_TMP))
-    aside = None
-    try:
-        tmp.chmod(0o755)                 # a folder like the others, not mkdtemp's owner-only one
-        built = tmp / "tree"
-        seen = set()
-        for top, dirs, files in os.walk(source, followlinks=True):
-            real = os.path.realpath(top)
-            if real in seen:             # a folder linked into itself: once is enough
-                dirs[:] = []
-                continue
-            seen.add(real)
-            here = built / os.path.relpath(top, source)
-            here.mkdir(exist_ok=True)
-            for name in files:
-                _file_view(pathlib.Path(top) / name, here / name)
-        if link.is_symlink() or link.exists():
-            aside = tmp / "old"
-            try:
-                os.rename(link, aside)
-            except FileNotFoundError:    # moved by a process that holds no lock
-                aside = None
-        try:
-            os.rename(built, link)
-        except OSError:
-            if not (link.is_dir() and not link.is_symlink()):
-                raise                    # not a process that holds no lock, which put a whole folder there first
-    finally:
-        _remove_built(tmp)
+def _tree_view(source: pathlib.Path, target: pathlib.Path) -> None:
+    """``target`` (not there yet): a real folder holding what the folder ``source`` holds, files linked."""
+    seen = set()
+    for top, dirs, files in os.walk(source, followlinks=True):
+        real = os.path.realpath(top)
+        if real in seen:                 # a folder linked into itself: once is enough
+            dirs[:] = []
+            continue
+        seen.add(real)
+        here = target / os.path.relpath(top, source)
+        here.mkdir(exist_ok=True)
+        for name in files:
+            _file_view(pathlib.Path(top) / name, here / name)
 
 
 def _item_prefix(prefix: str, index: Optional[int]) -> str:

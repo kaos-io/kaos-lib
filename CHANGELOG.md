@@ -170,13 +170,16 @@ template.** Nothing in kaos-lib converts an old app.
   `Path.rglob("*")`, `glob("**")` and `os.walk` do not follow, so a step that walked its input saw only `data.yaml`, and its
   output then failed its check ("output '…' failed its check: it holds N files; at least 2 are needed"). Folders are now real
   folders and each file is a hard link to the staged file (no bytes are copied), or a symlink to it where a hard link cannot be
-  made. `data.yaml` is still the rewritten one. The folder holds only the dataset's files: kaos-lib builds each folder beside it
-  (`<view>.kaos-view-tmp-*`) and renames it in, under a lock beside it (`<view>.kaos-view.lock`), so the processes of a step
-  with `matrix=` build it once and the others wait; `<view>.kaos-view-complete`, beside it and written last, says it is whole.
-  A view without it (cut short by a killed process, or left by an older kaos-lib with symlinked folders) is made again, and
-  build folders a killed process left are removed. When the dataset cache is on another file system than the staged copy, the
-  view goes under `$KAOS_STAGED_ROOT/.kaos-views/`, beside the copy, so its files are hard links there too; when that folder
-  cannot be written, the view stays in the cache with a symlink for each file (one inode each against the cache's quota).
+  made. `data.yaml` is still the rewritten one. Each staged copy gets its own view, named after the copy (its place, its
+  inode and its record), in `<cache folder of the commit>.kaos-views/`: two apps or two HPC jobs that stage the same commit
+  never share or change each other's view. A view is built whole in `<name>.tmp-<host>-<pid>-<random>` beside it and put in
+  place by one rename; once there it is never changed, moved or removed. A lock beside it (waited for at most 10 minutes)
+  spares the processes of a step with `matrix=` from building it twice, and a view is right without it (a file system with no
+  locks). Build folders of a process that is gone on this host, or untouched for a day, are removed. A view an older kaos-lib
+  made, with symlinked folders, is left where it is and no longer used. When the dataset cache is on another file system than
+  the staged copy, the views go under `$KAOS_STAGED_ROOT/.kaos-views/`, beside the copy, so their files are hard links there
+  too; when that folder cannot be written, they stay in the cache with a symlink for each file (one inode each against the
+  cache's quota).
 - An upload no longer holds the file in memory (PRD novelcore/kaos#3183 F-12). A file was built into a form in memory before it
   was sent, sixteen files at a time, so a step that wrote files of about 1 GiB was killed for memory while it saved its
   output. A file is now read from disk while it is sent. An upload that is sent again after a refused key is also sent
