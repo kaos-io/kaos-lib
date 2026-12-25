@@ -437,12 +437,16 @@ def print_result(step: steps.StepInfo, work: pathlib.Path, results: pathlib.Path
         print(f"Result of {step.name}: none written. The steps that need it would see it as not run.")
         return
     text = file.read_text(encoding="utf-8", errors="replace")
-    results.mkdir(parents=True, exist_ok=True)
-    kept.write_text(text, encoding="utf-8")
     try:
         result = json.loads(text)
     except ValueError:
         result = {}
+    if result.get("status") == "failed":             # it says why the step failed; it is not a result for the next step
+        kept.unlink(missing_ok=True)
+        print(f"Result of {step.name}: none, the step failed. The steps that need it would see it as not run.")
+        return
+    results.mkdir(parents=True, exist_ok=True)
+    kept.write_text(text, encoding="utf-8")
     if result.get("status") == "skipped":
         print(f"Result of {step.name} (kept in {kept}): skipped. {result.get('reason')}")
         print("  The steps that need it still run and see it as skipped (kaos_lib.step.skipped).")

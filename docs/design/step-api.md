@@ -179,7 +179,7 @@ byte for byte against every `.wire` fixture. Shown here indented for reading:
   input is asked for counts. A staged input and a copy found on the machine's own disk have no entry. Without a run
   disk there is no `inputs` and the result is what it always was. A reader that does not know `inputs` passes over
   it. `inputs` is left out whole when the result would be over 6 KiB with it (the limit of a result is 8 KiB, so
-  there is room left). A step that fails writes no result, so it says nothing.
+  there is room left). A step that fails writes no result, so it says nothing (but for a full run disk, below).
   The record of the run (`kaos-runs/<run>/<step>.json`) keeps the result without `inputs`: a later run that reuses the
   step took or downloaded nothing itself.
   An HPC (Slurm) job (`$KAOS_STAGED_ROOT` or `$SLURM_JOB_ID` is set) never writes `inputs`: the HPC runner refuses a
@@ -190,6 +190,12 @@ byte for byte against every `.wire` fixture. Shown here indented for reading:
    "inputs": {"dataset": {"source": "run-disk", "bytes": 38654705664},
               "weights": {"source": "download", "to": "run-disk", "bytes": 52428800}}}
   ```
+- **A full run disk** (PRD novelcore/kaos#3183 AC-46). A step that ends with an exception because the run disk has no
+  space left, and has not handed on a result, leaves
+  `{"version": 1, "status": "failed", "failure": {"code": "run_disk_full"}}` (and `inputs`, as above) for the platform to
+  show the cause. It is written by the exception hook, best effort: the error line and the exit code are the same with and
+  without it. It is not a result: no record of it is kept, a context that carries it in `upstream` is refused, and
+  `kaosctl step run` does not keep it for the next step. No other failure writes a result file.
 - **The "absent" sentinel.** kaos-lib never writes it. When a step wrote no result (it was skipped by `when=`,
   or it ended without calling `result()`), the platform hands its consumers `{"version": 1, "status": "absent"}`
   in `context.upstream[<step>]`. It is never `{}`. `upstream("x")` on an absent result raises, naming `x`
@@ -296,7 +302,8 @@ reuses the layout rules kaos-lib already has. A free-form assertion needs no API
 
 ## 8. What fails loudly
 
-Every failure is a `StepError` (a new subclass of `KaosLibError`), exits non-zero, and writes no result file.
+Every failure is a `StepError` (a new subclass of `KaosLibError`), exits non-zero, and writes no result file (a full
+run disk is the one exception, section 5).
 `<…>` is filled in.
 
 | When | Message |

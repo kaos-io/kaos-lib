@@ -52,6 +52,7 @@ SKIP_REASON_MAX = 300               # characters of the reason of step.skip()
 KINDS = ("ingest", "transform", "train", "evaluate", "publish", "control")
 WORK = "/work"                      # the step's working folder
 RESULT_FILE = "/work/output/kaos-result.json"
+DISK_FULL = "run_disk_full"         # ``failure.code`` of the result of a step that failed on a full run disk
 RESERVED_PREFIX = "kaos-"
 RESERVED_FOLDER = ".kaos"                   # the folder at the root of a dataset that the platform keeps for itself
 NAME_MAX = 40
@@ -862,6 +863,15 @@ def _sized(result: dict) -> str:
     return text
 
 
+def _hand_on(text: str) -> None:
+    """Write the result file, whole or not at all."""
+    target = _work(RESULT_FILE)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".part")
+    partial.write_text(text, encoding="ascii")
+    os.replace(partial, target)
+
+
 def result(**values) -> None:
     """Save every output and hand the result on. ``values`` are small JSON values for the steps that need this
     one (``step.upstream(...).values`` there). Call it once, last; a step with nothing to hand on calls
@@ -893,11 +903,7 @@ def result(**values) -> None:
     _sized(body)
     text = _with_inputs(run, body)
     _ledger_on_mlflow()
-    target = _work(RESULT_FILE)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(target.name + ".part")
-    partial.write_text(text, encoding="ascii")
-    os.replace(partial, target)
+    _hand_on(text)
     run.done = True
     _record(run, text)
 
@@ -915,11 +921,7 @@ def skip(reason: str) -> None:
     if len(reason) > SKIP_REASON_MAX:
         _fail(f"the reason of step.skip() has {len(reason)} characters; the limit is {SKIP_REASON_MAX}. Say it shorter.")
     text = _with_inputs(run, {"version": VERSION, "status": "skipped", "reason": reason})
-    target = _work(RESULT_FILE)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.with_name(target.name + ".part")
-    partial.write_text(text, encoding="ascii")
-    os.replace(partial, target)
+    _hand_on(text)
     run.done = True
     print(f"step '{run.step.step}' skipped: {reason}", flush=True)
     _record(run, text)
@@ -946,6 +948,18 @@ def _record(run: _Running, text: str) -> None:
         print(f"WARNING: the result of step '{run.step.step}' could not be saved for a later run to reuse "
               f"({exc.__class__.__name__}: {exc}). The step succeeded. This run cannot be reused from a later step: "
               "its result for this step is not saved.", file=sys.stderr, flush=True)
+
+
+def _say_disk_full(run: _Running) -> None:
+    """Leave a result that says the step failed because the run disk is full, for the platform to show: no step takes
+    it for a result. The step still fails as it did: ``run.done`` stays False, no record is saved, and whatever goes wrong
+    here (the machine's own disk may be full too) is passed over. Not after a result was handed on, and not in a forked
+    child, whose failure is not the step's."""
+    try:
+        if not run.done and os.getpid() == run.pid:
+            _hand_on(_with_inputs(run, {"version": VERSION, "status": "failed", "failure": {"code": DISK_FULL}}))
+    except Exception:  # noqa: BLE001 - the error is told already; saying its cause again must not change the end
+        pass
 
 
 def _ledger_on_mlflow() -> None:
@@ -976,6 +990,7 @@ def _watch_exit(run: _Running) -> None:
         full = rundisk.full_disk_error(exc)
         if full:                             # where in the code it happened does not matter: the disk is too small
             print(f"ERROR: {full}", file=sys.stderr, flush=True)
+            _say_disk_full(run)
         elif isinstance(exc, KaosLibError):    # its message says what happened and what to do: one line, no traceback
             print(f"ERROR: {exc}{_where(trace)}", file=sys.stderr, flush=True)
         else:

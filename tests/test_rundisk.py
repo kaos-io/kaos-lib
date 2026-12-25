@@ -525,12 +525,16 @@ def test_a_download_that_fills_the_disk_is_told_after_its_half_copy_is_removed(t
     assert gate or failed.value.filename is None                  # without a run disk the error is as it was
 
 
-def run_full(tmp_path, file):
-    """A step in its own process that finds no space for ``file``: exit code and stderr."""
+def result_file(tmp_path):
+    return tmp_path / "work" / "output" / "kaos-result.json"
+
+
+def run_full(tmp_path, file, before=""):
+    """A step in its own process that finds no space for ``file``, after the lines ``before``: exit code and stderr."""
     script = tmp_path / "entry.py"
-    script.write_text("import errno\nfrom kaos_lib import step\nstep.WORK = %r\nstep.RESULT_FILE = %r\nstep.start()\n"
+    script.write_text("import errno, os\nfrom kaos_lib import step\nstep.WORK = %r\nstep.RESULT_FILE = %r\nstep.start()\n%s"
                       "raise OSError(errno.ENOSPC, 'No space left on device', %r)\n"
-                      % (str(tmp_path / "work"), str(tmp_path / "work" / "output" / "kaos-result.json"), str(file)))
+                      % (str(tmp_path / "work"), str(result_file(tmp_path)), before, str(file)))
     env = {**os.environ, "PYTHONPATH": str(pathlib.Path(kaos_lib.__file__).parent.parent),
            step.ENV: lock.wire(context())}
     done = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120)
@@ -539,6 +543,68 @@ def run_full(tmp_path, file):
 
 def test_a_full_run_disk_ends_the_step_with_one_line(disk, tmp_path):
     assert run_full(tmp_path, disk / "x.bin") == (1, "ERROR: " + FULL % disk + "\n")
+
+
+FAILED = '{"version":1,"status":"failed","failure":{"code":"run_disk_full"}}'
+
+
+def test_a_step_that_failed_on_a_full_run_disk_says_so_in_its_result(disk, tmp_path):
+    """The platform reads the cause from the result; the step fails as it did."""
+    assert run_full(tmp_path, disk / "x.bin")[0] == 1
+    assert result_file(tmp_path).read_text() == FAILED
+    assert [p.name for p in result_file(tmp_path).parent.iterdir()] == ["kaos-result.json"]    # no .part left
+
+
+def full_in_this_process(disk):
+    sys.excepthook(OSError, no_space(disk / "x.bin"), None)
+
+
+def test_the_result_of_a_full_run_disk_has_where_the_inputs_came_from_and_no_record(disk, tmp_path, monkeypatch, capsys):
+    begin(monkeypatch)
+    monkeypatch.setattr(step, "_record", lambda *args: pytest.fail("a failed step is not reusable"))
+    step._running.sources["raw"] = {"source": "run-disk", "bytes": 6}
+    full_in_this_process(disk)
+    assert json.loads(result_file(tmp_path).read_text()) == {**json.loads(FAILED),
+                                                             "inputs": {"raw": {"source": "run-disk", "bytes": 6}}}
+    assert capsys.readouterr().err == "ERROR: " + FULL % disk + "\n"
+    assert not step._running.done
+
+
+@pytest.mark.parametrize("error", ["OSError(errno.EACCES, 'Permission denied', 'x')", "step.StepError('no')"])
+def test_a_step_that_failed_for_another_reason_writes_no_result(disk, tmp_path, error):
+    assert run_full(tmp_path, disk / "x.bin", before=f"raise {error}\n")[0] == 1
+    assert not result_file(tmp_path).exists()
+
+
+@pytest.mark.parametrize("gate", [False, True])
+def test_a_full_disk_that_is_not_the_run_disk_writes_no_result(tmp_path, monkeypatch, gate):
+    if gate:
+        (tmp_path / "disk").mkdir()
+        monkeypatch.setenv("KAOS_RUN_DISK", str(tmp_path / "disk"))
+    assert run_full(tmp_path, tmp_path / "work" / "x.bin")[0] == 1
+    assert not result_file(tmp_path).exists()
+
+
+def test_a_result_already_handed_on_stays_when_the_run_disk_is_full_after_it(disk, tmp_path, monkeypatch):
+    begin(monkeypatch, produces=())
+    monkeypatch.setattr(step, "_record", lambda *args: None)
+    step.result(rows=1)
+    before = result_file(tmp_path).read_text()
+    full_in_this_process(disk)
+    assert result_file(tmp_path).read_text() == before and json.loads(before)["status"] == "ok"
+
+
+def test_a_result_that_cannot_be_written_changes_nothing_of_the_failure(disk, tmp_path):
+    (tmp_path / "work").write_text("a file where the folder should be")
+    assert run_full(tmp_path, disk / "x.bin") == (1, "ERROR: " + FULL % disk + "\n")
+
+
+def test_a_forked_child_that_fails_does_not_write_the_result_of_the_step(disk, tmp_path):
+    """The child has the hook too, and the step may go on without it."""
+    child = "pid = os.fork()\nif pid:\n    os.waitpid(pid, 0)\n    os._exit(7)\n"
+    code, err = run_full(tmp_path, disk / "x.bin", before=child)
+    assert (code, err) == (7, "ERROR: " + FULL % disk + "\n")
+    assert not result_file(tmp_path).exists()
 
 
 @pytest.mark.parametrize("gate", [False, True])

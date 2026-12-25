@@ -6,6 +6,7 @@ import json
 import sys
 import os
 import re
+import types
 
 import pytest
 
@@ -1242,3 +1243,20 @@ def test_an_environment_from_kaosctls_own_version_follows_the_platform(repo, ins
     capsys.readouterr()
     assert cli.main(["step", "run", "data-summary", str(repo)]) == 0
     assert "kaos-lib 1.0.0rc34 → 1.0.0rc35" in capsys.readouterr().out
+
+
+def test_the_result_of_a_failed_step_is_not_kept_for_the_next_one(tmp_path, capsys):
+    """Neither its last good result nor the failed one: the next step sees the step as not run."""
+    work, results = tmp_path / "work", tmp_path / "results"
+    (work / "output").mkdir(parents=True)
+    results.mkdir()
+    failed = '{"version":1,"status":"failed","failure":{"code":"run_disk_full"}}'
+    (work / "output" / "kaos-result.json").write_text(failed)
+    (results / "train.json").write_text('{"version":1,"status":"ok"}')
+    run.print_result(types.SimpleNamespace(name="train"), work, results, tmp_path / "staged")
+    assert not (results / "train.json").exists()
+    assert capsys.readouterr().out == ("Result of train: none, the step failed. The steps that need it would see it as "
+                                       "not run.\n")
+    (results / "train.0.json").write_text(failed)
+    entry, ran = run.matrix_upstream("train", [{"lr": 1}], results)
+    assert entry["items"] == [{"index": 0, "values": {"lr": 1}, "status": "failed"}] and ran == 0
