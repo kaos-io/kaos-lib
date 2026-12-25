@@ -496,12 +496,12 @@ _DATA_FILES = {"data.yaml", "notes.txt", "images/train/train1.jpg", "images/val/
 
 
 def _walked(folder: pathlib.Path) -> dict:
-    """What each usual way of walking a folder finds in it: no symlinked folder is followed."""
+    """What each usual way of walking a folder finds in it (hidden names too): no symlinked folder is followed."""
     found = {"rglob": {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()},
              "glob": {p.relative_to(folder).as_posix() for p in folder.glob("**/*") if p.is_file()},
              "os.walk": {(pathlib.Path(d) / f).relative_to(folder).as_posix()
                          for d, _, files in os.walk(folder) for f in files}}
-    return {how: {f for f in files if not f.startswith(".")} for how, files in found.items()}
+    return found
 
 
 def test_the_input_folder_of_a_staged_yolo_dataset_is_a_normal_folder_every_walk_sees_whole(monkeypatch, lake,
@@ -523,12 +523,108 @@ def test_a_view_made_by_an_older_kaos_lib_with_symlinked_folders_is_made_whole(m
     begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
     staged = _staged_yolo(lake, tmp_path, monkeypatch)
     folder = step.input("raw")
-    for name in ("images", "labels"):            # as an older kaos-lib left it in the cache
+    for name in ("images", "labels"):            # as an older kaos-lib left it in the cache, with no record
         (folder / name).unlink() if (folder / name).is_symlink() else shutil.rmtree(folder / name)
         (folder / name).symlink_to(staged / name, target_is_directory=True)
+    folder.with_name(folder.name + step.VIEW_DONE).unlink(missing_ok=True)
     assert step.input("raw") == folder
     assert _walked(folder)["os.walk"] == _DATA_FILES
     assert not (folder / "images").is_symlink() and (staged / "images" / "train" / "train1.jpg").is_file()
+
+
+def _beside(folder: pathlib.Path) -> set:
+    """kaos-lib's own names beside the view folder."""
+    return {p.name[len(folder.name):] for p in folder.parent.iterdir() if p.name.startswith(folder.name + ".")}
+
+
+def test_concurrent_builders_of_one_view_build_it_once_and_none_walks_a_half_made_one(monkeypatch, lake, tmp_path):
+    """Several processes of a step (a fan-out) ask for the same view at once: one builds it, the others wait, and
+    each finds the whole view and nothing else in it."""
+    import threading
+    import time as _time
+    from kaos_lib import layouts
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    entry = layouts.load("yolo").entry_of(staged, tmp_path / "view")
+    real_link, links = os.link, []
+
+    def slow_link(src, dst, *a, **k):
+        links.append(dst)
+        _time.sleep(0.02)
+        return real_link(src, dst, *a, **k)
+    monkeypatch.setattr(os, "link", slow_link)
+    seen, errors, start = [], [], threading.Barrier(4)
+
+    def build():
+        try:
+            start.wait()
+            step._view_of(staged, entry)
+            seen.append(_walked(entry.parent))
+        except Exception as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+    threads = [threading.Thread(target=build) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []
+    assert seen == [{how: _DATA_FILES for how in ("rglob", "glob", "os.walk")}] * 4
+    assert len(links) == len(_DATA_FILES) - 1                           # every file but data.yaml, linked once
+    assert _beside(entry.parent) == {step.VIEW_DONE, step.VIEW_LOCK}     # no build folder left beside it
+
+
+def test_build_folders_a_killed_builder_left_are_swept_and_never_walked(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    folder = step.input("raw")
+    folder.with_name(folder.name + step.VIEW_DONE).unlink()             # killed before it was marked complete
+    dead = folder.with_name(folder.name + step.VIEW_TMP + "dead") / "tree"
+    dead.mkdir(parents=True)
+    (dead / "x.jpg").write_bytes(b"x")
+    (folder / ".kaos-view-old" / "train").mkdir(parents=True)          # inside the view, as an unreleased build left it
+    (folder / ".kaos-view-old" / "train" / "y.jpg").write_bytes(b"y")
+    assert step.input("raw") == folder
+    assert _walked(folder) == {how: _DATA_FILES for how in ("rglob", "glob", "os.walk")}
+    assert _beside(folder) == {step.VIEW_DONE, step.VIEW_LOCK}
+    assert (staged / "images" / "train" / "train1.jpg").is_file()
+
+
+def test_a_view_not_marked_complete_is_made_again_and_its_record_is_beside_it(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    folder = step.input("raw")
+    assert not [p for p in folder.iterdir() if p.name.startswith(".")]   # the record is beside the view, not in it
+    (folder / "labels" / "val" / "val1.txt").unlink()                    # a half-made view: its record was never written
+    folder.with_name(folder.name + step.VIEW_DONE).unlink()
+    assert step.input("raw") == folder
+    assert _walked(folder)["os.walk"] == _DATA_FILES
+    (folder / "labels" / "val" / "val1.txt").unlink()                    # marked complete: trusted, not walked again
+    step.input("raw")
+    assert not (folder / "labels" / "val" / "val1.txt").exists()
+    local.staged_marker(staged).write_text(local.staged_marker(staged).read_text() + " ")   # the copy staged again
+    step.input("raw")
+    assert (folder / "labels" / "val" / "val1.txt").is_file()
+
+
+def test_a_view_goes_beside_the_staged_copy_when_the_cache_is_on_another_file_system(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    monkeypatch.setattr(step, "_device", lambda p: 1 if staged in (p, *p.parents) or p == staged.parent else 2)
+    folder = step.input("raw")
+    assert staged.parent / step.VIEWS_DIR in folder.parents
+    assert _walked(folder) == {how: _DATA_FILES for how in ("rglob", "glob", "os.walk")}
+    assert not (folder / "images" / "train" / "train1.jpg").is_symlink()   # hard links: one file system
+    assert step.input("raw") == folder                                     # the staged copy is still found
+
+
+def test_a_view_stays_in_the_cache_when_the_staged_root_cannot_be_written(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    monkeypatch.setattr(step, "_device", lambda p: 1 if staged in (p, *p.parents) or p == staged.parent else 2)
+    staged.parent.chmod(0o555)
+    try:
+        folder = step.input("raw")
+    finally:
+        staged.parent.chmod(0o755)
+    assert staged.parent not in folder.parents
+    assert _walked(folder)["os.walk"] == _DATA_FILES
 
 
 def test_a_view_falls_back_to_file_links_where_a_hard_link_cannot_be_made(monkeypatch, lake, tmp_path):
