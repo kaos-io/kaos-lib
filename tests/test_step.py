@@ -476,6 +476,246 @@ def test_the_input_folder_of_a_staged_yolo_dataset_holds_the_data_as_on_a_pod(mo
     assert step.input("raw") == folder                                 # asked again: the same folder, no error
 
 
+def _staged_yolo(lake, tmp_path, monkeypatch, root: str = "staged") -> pathlib.Path:
+    staged = tmp_path / root / "raw"
+    for split in ("train", "val"):
+        (staged / "images" / split).mkdir(parents=True)
+        (staged / "labels" / split).mkdir(parents=True)
+        (staged / "images" / split / f"{split}1.jpg").write_bytes(b"i")
+        (staged / "labels" / split / f"{split}1.txt").write_text("0 0.5 0.5 0.1 0.1\n")
+    (staged / "notes.txt").write_text("n")
+    (staged / "data.yaml").write_text("path: .\ntrain: images/train\nval: images/val\nnames: [x]\n")
+    monkeypatch.setenv("KAOS_STAGED_ROOT", str(tmp_path / root))
+    local.staged_marker(staged).write_text(json.dumps(
+        {"repo": "dataset-raw-images", "commit": lake.commit_of["raw"], "full": True, "layout": "yolo"}))
+    return staged
+
+
+_DATA_FILES = {"data.yaml", "notes.txt", "images/train/train1.jpg", "images/val/val1.jpg",
+               "labels/train/train1.txt", "labels/val/val1.txt"}
+_WHOLE = {how: _DATA_FILES for how in ("rglob", "glob", "os.walk")}
+
+
+def _walked(folder: pathlib.Path) -> dict:
+    """What each usual way of walking a folder finds in it (hidden names too): no symlinked folder is followed."""
+    return {"rglob": {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()},
+            "glob": {p.relative_to(folder).as_posix() for p in folder.glob("**/*") if p.is_file()},
+            "os.walk": {(pathlib.Path(d) / f).relative_to(folder).as_posix()
+                        for d, _, files in os.walk(folder) for f in files}}
+
+
+def _yolo():
+    from kaos_lib import layouts
+    return layouts.load("yolo")
+
+
+def _builds(home: pathlib.Path) -> list:
+    return sorted(p.name for p in home.iterdir() if step.VIEW_TMP in p.name)
+
+
+def test_the_input_folder_of_a_staged_yolo_dataset_is_a_normal_folder_every_walk_sees_whole(monkeypatch, lake,
+                                                                                            tmp_path):
+    """A local `kaosctl step run --input <repo>@ref` stages a yolo sample; a step that walks its input with rglob or
+    os.walk saw only data.yaml when images/ and labels/ were symlinked folders, and its output failed its check."""
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    folder = step.input("raw")
+    assert folder != staged
+    assert _walked(folder) == _WHOLE
+    assert not [p for p in folder.rglob("*") if p.is_dir() and p.is_symlink()]
+    assert (folder / "images" / "train" / "train1.jpg").read_bytes() == b"i"
+    assert (folder / "labels" / "val" / "val1.txt").samefile(staged / "labels" / "val" / "val1.txt")  # linked, not copied
+    assert step.input("raw") == folder and _walked(folder) == _WHOLE                       # asked again: the same
+    assert _builds(folder.parent) == []
+
+
+def test_a_view_an_older_kaos_lib_left_with_symlinked_folders_is_left_alone_and_not_used(monkeypatch, lake,
+                                                                                         tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    old = local.cache_dir("dataset-raw-images", lake.commit_of["raw"])
+    old.mkdir(parents=True)
+    (old / "data.yaml").write_text("path: x\n")
+    for name in ("images", "labels"):
+        (old / name).symlink_to(staged / name, target_is_directory=True)
+    folder = step.input("raw")
+    assert folder != old and _walked(folder) == _WHOLE
+    assert sorted(p.name for p in old.iterdir()) == ["data.yaml", "images", "labels"] and (old / "images").is_symlink()
+
+
+def test_two_staged_copies_of_one_commit_get_their_own_views_and_one_build_leaves_the_other_alone(monkeypatch, lake,
+                                                                                                 tmp_path):
+    """Two apps, or two HPC jobs, stage the same commit in two places: each gets its own view, and building one never
+    changes the other while a step reads it."""
+    import yaml
+    home = tmp_path / "views"
+    first = _staged_yolo(lake, tmp_path, monkeypatch, "staged-a")
+    view_a = step._view(first, _yolo(), home)
+    before = (_walked(view_a), [os.stat(p).st_ino for p in sorted(view_a.rglob("*"))])
+    second = _staged_yolo(lake, tmp_path, monkeypatch, "staged-b")
+    with os.scandir(view_a / "images" / "train") as reading:       # a reader in the middle of its walk
+        view_b = step._view(second, _yolo(), home)
+        assert [e.name for e in reading] == ["train1.jpg"]
+    assert view_a != view_b
+    assert (_walked(view_a), [os.stat(p).st_ino for p in sorted(view_a.rglob("*"))]) == before
+    assert yaml.safe_load((view_a / "data.yaml").read_text())["path"] == str(first.resolve())
+    assert yaml.safe_load((view_b / "data.yaml").read_text())["path"] == str(second.resolve())
+    assert step._view(first, _yolo(), home) == view_a                # asked again: the first one, as it was
+
+
+def test_a_copy_staged_again_at_the_same_place_reuses_its_view(monkeypatch, lake, tmp_path):
+    """`kaosctl step run` deletes and stages the input again on every run: same commit, same place, new inodes. The
+    view made the first time is used again, even with the first copy's files gone (its links keep their bytes, and they
+    are the same bytes): one view for each commit, layout and place, so the disk does not grow with each run."""
+    home = tmp_path / "views"
+    views = set()
+    for _ in range(3):
+        shutil.rmtree(tmp_path / "staged", ignore_errors=True)
+        staged = _staged_yolo(lake, tmp_path, monkeypatch)
+        view = step._view(staged, _yolo(), home)
+        views.add((view, os.stat(view).st_ino))
+        assert _walked(view) == _WHOLE
+    assert len(views) == 1
+    assert sorted(p.name for p in home.iterdir() if not p.name.endswith(".lock")) == [next(iter(views))[0].name]
+
+
+def test_a_layout_without_an_entry_file_reads_the_staged_copy_and_builds_nothing(monkeypatch, lake, tmp_path):
+    staged, home = _staged_yolo(lake, tmp_path, monkeypatch), tmp_path / "views"
+
+    class Plain:
+        name = "plain"
+        def _hook_fn(self, _name): return None
+        def entry_of(self, data, _target): return data
+    assert step._view(staged, Plain(), home) == staged
+    assert not home.exists()
+
+
+def _race(monkeypatch, staged, home, n=4):
+    """``n`` threads build the view of ``staged`` at once, each walking it as soon as it has it."""
+    import threading
+    import time as _time
+    real_link, links = os.link, []
+
+    def slow_link(src, dst, *a, **k):
+        links.append(dst)
+        _time.sleep(0.02)
+        return real_link(src, dst, *a, **k)
+    monkeypatch.setattr(os, "link", slow_link)
+    got, errors, start = [], [], threading.Barrier(n)
+
+    def build():
+        try:
+            start.wait()
+            view = step._view(staged, _yolo(), home)
+            got.append((view, os.stat(view).st_ino, _walked(view)))
+        except Exception as exc:  # noqa: BLE001 - reported below
+            errors.append(exc)
+    threads = [threading.Thread(target=build) for _ in range(n)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []
+    return got, links
+
+
+def test_concurrent_builders_with_the_lock_build_a_view_once(monkeypatch, lake, tmp_path):
+    staged, home = _staged_yolo(lake, tmp_path, monkeypatch), tmp_path / "views"
+    got, links = _race(monkeypatch, staged, home)
+    assert len({(v, ino) for v, ino, _ in got}) == 1 and [w for _, _, w in got] == [_WHOLE] * 4
+    assert len(links) == len(_DATA_FILES) - 1                           # every file but data.yaml, linked once
+    assert _builds(home) == []
+
+
+def test_concurrent_builders_without_a_lock_all_get_one_whole_view_and_none_removes_it(monkeypatch, lake, tmp_path):
+    """On a file system without locks (Lustre without flock, some NFS) every process builds: the first rename wins,
+    the others drop their own build and take the winner's, which nobody moves or removes."""
+    staged, home = _staged_yolo(lake, tmp_path, monkeypatch), tmp_path / "views"
+
+    class NoLock:
+        def __init__(self, *_a, **_k): pass
+        def __enter__(self): return self
+        def __exit__(self, *_): pass
+    monkeypatch.setattr(step, "_ViewLock", NoLock)
+    got, links = _race(monkeypatch, staged, home)
+    assert len({(v, ino) for v, ino, _ in got}) == 1 and [w for _, _, w in got] == [_WHOLE] * 4
+    assert len(links) > len(_DATA_FILES) - 1                            # several built: correct all the same
+    view = got[0][0]
+    assert os.stat(view).st_ino == got[0][1] and _walked(view) == _WHOLE
+    assert _builds(home) == []
+
+
+def test_a_lock_that_another_builder_holds_too_long_is_waited_for_only_so_long(monkeypatch, lake, tmp_path):
+    staged, home = _staged_yolo(lake, tmp_path, monkeypatch), tmp_path / "views"
+    home.mkdir()
+    monkeypatch.setattr(step, "VIEW_LOCK_WAIT", 0.3)
+    with step._ViewLock(home / (step._view_key(staged, _yolo()) + ".lock")):    # a builder that hangs
+        view = step._view(staged, _yolo(), home)
+    assert _walked(view) == _WHOLE
+
+
+def test_build_folders_of_dead_processes_or_a_day_old_are_swept_and_live_ones_and_views_are_kept(monkeypatch, lake,
+                                                                                                 tmp_path):
+    import subprocess as sp
+    import time as _time
+    staged, home = _staged_yolo(lake, tmp_path, monkeypatch), tmp_path / "views"
+    other = _staged_yolo(lake, tmp_path, monkeypatch, "staged-b")
+    kept_view = step._view(other, _yolo(), home)                       # a published view: never swept
+    dead = sp.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    host, key = step._host(), "v-0000"
+
+    def build(name, age=0):
+        path = home / f"{key}{step.VIEW_TMP}{name}"
+        (path / "images").mkdir(parents=True)
+        (path / "images" / "x.jpg").write_bytes(b"x")
+        if age:
+            for p in (path / "images" / "x.jpg", path / "images", path):
+                os.utime(p, (_time.time() - age, _time.time() - age))
+        return path
+    gone = [build(f"{host}-{dead.pid}-aa"), build("elsewhere-1-bb", age=25 * 3600)]
+    kept = [build(f"{host}-{os.getpid()}-cc", age=2 * 3600), build("elsewhere-2-dd", age=2 * 3600)]
+    view = step._view(staged, _yolo(), home)
+    assert [p.exists() for p in gone] == [False, False]
+    assert [p.exists() for p in kept] == [True, True]
+    assert _walked(view) == _WHOLE and _walked(kept_view) == _WHOLE
+
+
+def test_a_view_goes_beside_the_staged_copy_when_the_cache_is_on_another_file_system(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    monkeypatch.setattr(step, "_device", lambda p: 1 if staged in (p, *p.parents) or p == staged.parent else 2)
+    folder = step.input("raw")
+    assert staged.parent / step.VIEWS_DIR in folder.parents
+    assert _walked(folder) == _WHOLE
+    assert not (folder / "images" / "train" / "train1.jpg").is_symlink()   # hard links: one file system
+    assert step.input("raw") == folder                                     # the staged copy is still found
+
+
+def test_a_view_stays_in_the_cache_when_the_staged_root_cannot_be_written(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+    monkeypatch.setattr(step, "_device", lambda p: 1 if staged in (p, *p.parents) or p == staged.parent else 2)
+    staged.parent.chmod(0o555)
+    try:
+        folder = step.input("raw")
+    finally:
+        staged.parent.chmod(0o755)
+    assert staged.parent not in folder.parents
+    assert _walked(folder)["os.walk"] == _DATA_FILES
+
+
+def test_a_view_falls_back_to_file_links_where_a_hard_link_cannot_be_made(monkeypatch, lake, tmp_path):
+    begin(monkeypatch, lake.context("context-no-upstream"), lake.client())
+    staged = _staged_yolo(lake, tmp_path, monkeypatch)
+
+    def no_link(*_a, **_k):
+        raise OSError(18, "Invalid cross-device link")
+    monkeypatch.setattr(os, "link", no_link)
+    folder = step.input("raw")
+    assert _walked(folder) == _WHOLE
+    image = folder / "images" / "train" / "train1.jpg"
+    assert image.is_symlink() and image.resolve() == (staged / "images" / "train" / "train1.jpg").resolve()
+
+
 # ----------------------------------------------------------------------------------------------------- upstream
 def test_a_step_that_is_not_upstream(monkeypatch):
     begin(monkeypatch, wire("context-one-upstream"))
