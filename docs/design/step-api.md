@@ -194,7 +194,9 @@ byte for byte against every `.wire` fixture. Shown here indented for reading:
   space left, and has not handed on a result, leaves
   `{"version": 1, "status": "failed", "failure": {"code": "run_disk_full"}}` (and `inputs`, as above) for the platform to
   show the cause. It is written by the exception hook, best effort: the error line and the exit code are the same with and
-  without it. It is not a result: no record of it is kept, a context that carries it in `upstream` is refused, and
+  without it. A result file that is already there, also from another process of the step, is never replaced. An error that
+  wraps the full disk (`__cause__`, or `__context__` unless it is suppressed; at most 10 deep) counts too: it is printed as
+  any other error, then the `run disk full` line follows. It is not a result: no record of it is kept, a context that carries it in `upstream` is refused, and
   `kaosctl step run` does not keep it for the next step. No other failure writes a result file.
 - **The "absent" sentinel.** kaos-lib never writes it. When a step wrote no result (it was skipped by `when=`,
   or it ended without calling `result()`), the platform hands its consumers `{"version": 1, "status": "absent"}`

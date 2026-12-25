@@ -20,6 +20,7 @@ from .errors import RunDiskFull, StepError
 DISK_ENV, SIZE_ENV = "KAOS_RUN_DISK", "KAOS_RUN_DISK_SIZE"
 FOLDER_MODE, FILE_MODE = 0o2775, 0o664
 STALE_PART_SECONDS = 600               # a half-written copy in which nothing changed for this long is nobody's
+CHAIN_MAX = 10                         # how many errors behind an error are looked at
 FULL_BELOW = 64 * 1024 * 1024          # bytes free on the run disk under which it counts as full
 
 
@@ -163,3 +164,18 @@ def full_disk_error(exc: BaseException) -> Optional[RunDiskFull]:
         return None
     size = f" ({size_label()})" if size_label() else ""
     return RunDiskFull(f"run disk full: {disk}{size} has no space left. Start the run again with a larger run disk.")
+
+
+def chained_full_disk_error(exc: BaseException) -> Optional[RunDiskFull]:
+    """``full_disk_error`` of the errors behind ``exc`` (a library that wraps a failed write in its own error): the ones
+    Python's traceback shows, so not what ``from None`` hides. At most ``CHAIN_MAX`` of them, each once."""
+    seen = {id(exc)}
+    for _ in range(CHAIN_MAX):
+        exc = exc.__cause__ if exc.__cause__ is not None else None if exc.__suppress_context__ else exc.__context__
+        if exc is None or id(exc) in seen:
+            return None
+        seen.add(id(exc))
+        full = full_disk_error(exc)
+        if full:
+            return full
+    return None
