@@ -563,6 +563,33 @@ def test_two_staged_copies_of_one_commit_get_their_own_views_and_one_build_leave
     assert step._view(first, _yolo(), home) == view_a                # asked again: the first one, as it was
 
 
+def test_a_copy_staged_again_at_the_same_place_reuses_its_view(monkeypatch, lake, tmp_path):
+    """`kaosctl step run` deletes and stages the input again on every run: same commit, same place, new inodes. The
+    view made the first time is used again, even with the first copy's files gone (its links keep their bytes, and they
+    are the same bytes): one view for each commit, layout and place, so the disk does not grow with each run."""
+    home = tmp_path / "views"
+    views = set()
+    for _ in range(3):
+        shutil.rmtree(tmp_path / "staged", ignore_errors=True)
+        staged = _staged_yolo(lake, tmp_path, monkeypatch)
+        view = step._view(staged, _yolo(), home)
+        views.add((view, os.stat(view).st_ino))
+        assert _walked(view) == _WHOLE
+    assert len(views) == 1
+    assert sorted(p.name for p in home.iterdir() if not p.name.endswith(".lock")) == [next(iter(views))[0].name]
+
+
+def test_a_layout_without_an_entry_file_reads_the_staged_copy_and_builds_nothing(monkeypatch, lake, tmp_path):
+    staged, home = _staged_yolo(lake, tmp_path, monkeypatch), tmp_path / "views"
+
+    class Plain:
+        name = "plain"
+        def _hook_fn(self, _name): return None
+        def entry_of(self, data, _target): return data
+    assert step._view(staged, Plain(), home) == staged
+    assert not home.exists()
+
+
 def _race(monkeypatch, staged, home, n=4):
     """``n`` threads build the view of ``staged`` at once, each walking it as soon as it has it."""
     import threading

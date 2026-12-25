@@ -616,15 +616,14 @@ def _device(path: pathlib.Path) -> Optional[int]:
 
 
 def _view_key(staged: pathlib.Path, layout) -> str:
-    """The name of the view of this staged copy: it differs for each copy (its path, device and inode, and its record
-    ``<folder>.kaos-ready``) and each layout, so two copies of one commit (two apps, two jobs) never share a view."""
-    st, ready = os.stat(staged), local.staged_marker(staged)
-    try:
-        record = ready.read_bytes()
-    except OSError:
-        record = b""
-    ident = "\0".join([str(staged.resolve()), str(st.st_dev), str(st.st_ino), getattr(layout, "name", ""),
-                       hashlib.sha256(record).hexdigest()])
+    """The name of the view of this staged copy: from the commit its record (``<folder>.kaos-ready``) names, which is a
+    hash of the content, the layout, and the copy's place. Two copies in two places (two apps, two jobs) never share a
+    view; a copy staged again at the same place (``kaosctl step run`` does it on every run) uses the view it had.
+
+    Not the copy's inode or its record's other fields: those change each time it is staged again, and each new key
+    would leave one more view on the disk, whose hard links keep the old copy's bytes."""
+    commit = str(local.staged_info(staged).get("commit") or "")
+    ident = "\0".join([commit, getattr(layout, "name", ""), str(staged.resolve())])
     return "v-" + hashlib.sha256(ident.encode()).hexdigest()[:24]
 
 
@@ -675,8 +674,13 @@ def _view(staged: pathlib.Path, layout, home: pathlib.Path) -> pathlib.Path:
     beside it and put in place by one rename to ``<key>`` (``_view_key``); a view that is there is whole, and is never
     changed, moved or removed. When two processes build it at once, the one that renames second removes its own
     build and takes the other's. A lock beside the views only spares the second build."""
+    if not layout._hook_fn("materialize"):     # no entry file to write: the copy itself is read, nothing is built
+        return pathlib.Path(layout.entry_of(staged, home))
     key = _view_key(staged, layout)
     view = home / key
+    # A view that is there is used as it is, also when the copy was staged again since (``kaosctl step run`` does it
+    # on every run) and the view's hard links are now the only ones left of their files (st_nlink 1): the commit is the
+    # same, so their bytes are the copy's, and the view is still right. Building it again would only take more disk.
     if view.is_dir():
         return view
     home.mkdir(parents=True, exist_ok=True)
@@ -688,8 +692,6 @@ def _view(staged: pathlib.Path, layout, home: pathlib.Path) -> pathlib.Path:
         tmp.mkdir()
         try:
             entry = pathlib.Path(layout.entry_of(staged, tmp))
-            if entry.parent != tmp:      # the layout writes no entry file: the copy itself is read
-                return entry if entry.is_dir() else entry.parent
             for child in staged.iterdir():
                 if child.name == entry.name:
                     continue
@@ -719,7 +721,8 @@ def _sweep_view_builds(home: pathlib.Path, now: Optional[float] = None) -> None:
             if path.is_symlink() or not path.is_dir():
                 continue
             parts = path.name.split(VIEW_TMP, 1)[1].rsplit("-", 2)
-            mine = len(parts) == 3 and parts[0] == host and parts[1].isdigit()
+            # os.kill(pid, 0) ends the process on Windows: there only the age counts
+            mine = os.name != "nt" and len(parts) == 3 and parts[0] == host and parts[1].isdigit()
             if (mine and not _alive(int(parts[1]))) or now - _last_touched(path) > VIEW_STALE_SECONDS:
                 shutil.rmtree(path, ignore_errors=True)
         except OSError:

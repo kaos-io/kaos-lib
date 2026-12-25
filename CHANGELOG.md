@@ -170,9 +170,10 @@ template.** Nothing in kaos-lib converts an old app.
   `Path.rglob("*")`, `glob("**")` and `os.walk` do not follow, so a step that walked its input saw only `data.yaml`, and its
   output then failed its check ("output '…' failed its check: it holds N files; at least 2 are needed"). Folders are now real
   folders and each file is a hard link to the staged file (no bytes are copied), or a symlink to it where a hard link cannot be
-  made. `data.yaml` is still the rewritten one. Each staged copy gets its own view, named after the copy (its place, its
-  inode and its record), in `<cache folder of the commit>.kaos-views/`: two apps or two HPC jobs that stage the same commit
-  never share or change each other's view. A view is built whole in `<name>.tmp-<host>-<pid>-<random>` beside it and put in
+  made. `data.yaml` is still the rewritten one. Each staged copy gets its own view, named after its commit, its layout and
+  its place, in `<cache folder of the commit>.kaos-views/`: two apps or two HPC jobs that stage the same commit in two places
+  never share or change each other's view, and a copy staged again at the same place (`kaosctl step run` does it on every
+  run) uses the view it had, so the disk holds one view for each commit, layout and place. A view is built whole in `<name>.tmp-<host>-<pid>-<random>` beside it and put in
   place by one rename; once there it is never changed, moved or removed. A lock beside it (waited for at most 10 minutes)
   spares the processes of a step with `matrix=` from building it twice, and a view is right without it (a file system with no
   locks). Build folders of a process that is gone on this host, or untouched for a day, are removed. A view an older kaos-lib
