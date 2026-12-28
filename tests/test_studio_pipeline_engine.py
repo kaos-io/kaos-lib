@@ -349,6 +349,18 @@ def test_a_failed_download_says_so_plainly(tmp_path):
         pe.fetch(pin, home, Server(error=requests.ConnectionError("no route")))
 
 
+def test_a_failed_engine_setup_names_the_reason_and_shows_the_installer_output(tmp_path, monkeypatch):
+    from kaos_lib.studio import pyenv
+    failed = pyenv.EnvResult("failed", "3.11.9", "installing the dependencies failed (output below)",
+                             "error: No solution found when resolving dependencies: hera>=5.16")
+    monkeypatch.setattr(pyenv, "ensure_env", lambda *a, **k: failed)
+    with pytest.raises(KaosLibError) as err:
+        pe.ensure(tmp_path, pe.resolve_pin(PINNED, None, {}), None, Server())
+    text = str(err.value)
+    assert "cannot set up the pipeline engine" in text
+    assert "installing the dependencies failed" in text and "No solution found" in text
+
+
 def test_a_download_that_is_too_large_is_stopped(tmp_path, monkeypatch):
     monkeypatch.setattr(pe, "MAX_WHEEL_BYTES", 10)
     with pytest.raises(KaosLibError, match="larger than"):
