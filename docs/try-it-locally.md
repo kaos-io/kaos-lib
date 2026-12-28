@@ -50,6 +50,9 @@ reference dataset, so make a folder of three small files for it first:
 mkdir reference && printf 'a\n' > reference/a.txt && printf 'b\n' > reference/b.txt && printf 'c\n' > reference/c.txt
 ```
 
+The step names and the `--set` keys come from your own `pipeline.py` and `config/` files: here `prepare` and
+`hello-world`; in the yolo template, for example, `model-registration` and `registration.registered_model_name`.
+
 ```bash
 kaosctl step run prepare --input dataset=./toy
 kaosctl step run hello-world --input reference=./reference
@@ -84,7 +87,25 @@ To feed a folder that is already in `.kaos/local/staged/<name>` (for example an 
 kaos-lib 0.5.0rc28 and earlier delete that folder: copy it outside `.kaos/local/staged/` first and pass the copy.
 A kept output stays usable when a later step adds files to it, such as the caches a training step writes next to its labels. When a step deletes or changes a file of it, or deletes the whole folder, the next run stops and names the step to run again: run that step again with `kaosctl step run <step>`.
 Nothing is uploaded: outputs
-stay in `.kaos/local/staged/<name>/`. Every flag, and what `--params-file` and `--python` do, is in the
+stay in `.kaos/local/staged/<name>/`.
+
+### Keep MLflow on your machine
+
+Without a flag, what a step sends to MLflow (runs, metrics, artifacts, model versions) goes to your project's MLflow,
+and `kaosctl step run` prints a NOTE when the step's code uses MLflow. Add `--mlflow-local` to keep all of it on your
+machine, in `.kaos/local/mlflow`. The model registry works there too, so a registration step can be tried in full. A
+tag that a step puts on a local output in the data store stays on your machine too. Use the flag for every step of
+the local run, so that each step finds the MLflow runs of the one before it. After the result, kaosctl prints how to
+look at the store, for example:
+
+```text
+MLflow output kept in .kaos/local/mlflow. See it with: mlflow ui --backend-store-uri sqlite:////home/me/app/.kaos/local/mlflow/mlflow.db
+```
+
+The store is a SQLite file when the step's Python has the full `mlflow` package, and a folder (`mlruns`) when it has only
+the MLflow client that kaos-lib installs.
+
+Every flag, and what `--params-file` and `--python` do, is in the
 [Reference](reference.md#kaosctl-step-run).
 
 ### See or edit the settings

@@ -17,14 +17,14 @@ import stat
 import tempfile
 from typing import Optional
 
-from .. import rundisk
+from .. import localrun, rundisk
 from ..errors import DatasetError, EmptyDataset
 from ..lakefs import LakeFS
 from ..transfer import download_prefixes
 
 MARKER = ".kubecore-dataset.json"   # a copy's marker is the file beside its folder, never a file in it
-STAGED_ENV, CACHE_ENV = "KAOS_STAGED_ROOT", "KUBECORE_CACHE_DIR"
-STAGED_MARKER = ".kaos-ready"      # beside a staged folder, written last by whoever staged it:
+STAGED_ENV, CACHE_ENV = localrun.STAGED_ENV, "KUBECORE_CACHE_DIR"
+STAGED_MARKER = localrun.STAGED_MARKER   # beside a staged folder, written last by whoever staged it:
                                    # {"repo", "commit", "owner", "full", optional "layout"}; kaos-lib's own (local
                                    # runs) also carries `stamp(folder)`, the platform's does not
 

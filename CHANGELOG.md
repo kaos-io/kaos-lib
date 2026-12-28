@@ -10,6 +10,15 @@ PRD novelcore/kaos#1911 F-02: one step contract. **Breaking: no app is moved; ev
 template.** Nothing in kaos-lib converts an old app.
 
 ### Added
+- `kaosctl step run <step> --mlflow-local` keeps every MLflow write of a local run on your machine, in `.kaos/local/mlflow`:
+  runs, metrics, artifacts and registered models, never the project's MLflow. The step gets the store through
+  `MLFLOW_TRACKING_URI` and `MLFLOW_REGISTRY_URI`, so plain `mlflow` code needs no change, and `kaos_lib.mlflow.mlflow()`
+  uses it whatever address it is given (one NOTE) and asks for no credential. The store is SQLite when the step's Python
+  has the full `mlflow` package, else a folder. Without the flag, a step whose code uses MLflow gets one NOTE.
+- In a local run, a lakeFS tag on a commit that a local run made (`LakeFS.create_tag`) is kept in
+  `.kaos/local/lakefs-tags.json` and `LakeFS.tag_commit` reads it back; nothing is sent. Other writes that name such a
+  commit say it exists only on this machine. `LakeFS.connect()` in a local run needs no login for these; the first request
+  to lakeFS says what is missing.
 - A run disk shared by the cloud steps of a run (PRD novelcore/kaos#3183 F-10). It is active only when `KAOS_RUN_DISK`, which the
   platform sets, names a folder that exists; otherwise nothing changes. A step image must be built again with this release to
   get it.

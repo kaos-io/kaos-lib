@@ -19,7 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from . import credentials, rundisk
+from . import credentials, localrun, rundisk
 from .config import resolve_endpoint
 from .errors import AuthError, KaosLibError, LakeFSError, NotFoundError, PermissionDenied
 
@@ -63,6 +63,12 @@ def _is_no_changes(exc: LakeFSError) -> bool:
     return exc.status == 400 and "no changes" in str(exc).lower()
 
 
+def _only_here(what: str, commit: str) -> KaosLibError:
+    """A write that names a commit of a local run: lakeFS does not have it, so it cannot be done there."""
+    return KaosLibError(f"{what}: the commit {commit} was made by a local run (kaosctl step run) and exists only on this "
+                        "machine, so lakeFS cannot use it. Nothing was sent. On the platform the step gets a real commit.")
+
+
 def _session(cred: credentials.Credential, pool: int) -> requests.Session:
     s = requests.Session()
     retry = Retry(total=5, backoff_factor=0.5, status_forcelist=[502, 503, 504],
@@ -104,12 +110,24 @@ class LakeFS:
         self._attempted = float("-inf")
         self._templates: Optional[dict] = None
         self._key_stamp = self._stamp_of_key_file()
+        self._unreachable: Optional[KaosLibError] = None   # a local run's client with no address or login: why
 
     @classmethod
     def connect(cls, url: Optional[str] = None, start: Optional[str] = None) -> "LakeFS":
-        """Resolve the endpoint and the credential chain and return a ready client."""
-        base = resolve_endpoint(url, start)
-        return cls(base, credentials.resolve(base))
+        """Resolve the endpoint and the credential chain and return a ready client.
+
+        In a local run (`kaosctl step run`) a missing address or login does not stop the step here: what a local run
+        keeps on this machine (a tag on a commit it made) needs neither, so the client is returned, and the first
+        request it would send raises the reason instead."""
+        try:
+            base = resolve_endpoint(url, start)
+            return cls(base, credentials.resolve(base))
+        except KaosLibError as exc:
+            if not localrun.active():
+                raise
+            client = cls(url or "", credentials.Credential())
+            client._unreachable = exc
+            return client
 
     def for_owner(self, owner: str) -> "LakeFS":
         """A client for the lakeFS of project ``owner`` (this client when ``owner`` is the own project).
@@ -121,6 +139,7 @@ class LakeFS:
         (``credentials.resolve_peer``). This project's access key is never sent to the owner.
         """
         from . import peers
+        self._no_server()
         if self.credential.key_file:
             self._fresh_key()       # a bearer client takes the key pair once the key file holds one
         if self.owner:
@@ -142,7 +161,13 @@ class LakeFS:
         return client
 
     # -- plumbing --------------------------------------------------------
+    def _no_server(self) -> None:
+        """Raise why this local run's client sends no request (no lakeFS address, no login), when that is so."""
+        if self._unreachable is not None:
+            raise type(self._unreachable)(*self._unreachable.args)
+
     def _call(self, method: str, path: str, ok=(200, 201, 204), what: str = "", **kw):
+        self._no_server()
         kw.setdefault("timeout", self.timeout)
         kw.setdefault("allow_redirects", method == "GET")
         what = what or f"{method} {path}"
@@ -304,6 +329,8 @@ class LakeFS:
                           what=f"branch {branch} of {repo}").json()["commit_id"]
 
     def create_branch(self, repo: str, name: str, source: str) -> None:
+        if localrun.local_commit(source):
+            raise _only_here(f"create branch {name}", source)
         self._call("POST", f"/repositories/{_q(repo)}/branches", json={"name": name, "source": source},
                    what=f"create branch {name}")
 
@@ -320,6 +347,8 @@ class LakeFS:
         With ``expected_head`` (a full commit id) the merge happens only while ``destination`` is still at that
         commit; when it moved, kaos-lake answers 412 and this raises ``LakeFSError`` with ``status == 412``.
         """
+        if localrun.local_commit(source):
+            raise _only_here(f"merge {source} into {destination}", source)
         body = {"message": message, "metadata": _strs(metadata)}
         if expected_head:
             body["expected_head"] = expected_head
@@ -342,6 +371,7 @@ class LakeFS:
     def dataset_templates(self) -> Optional[dict]:
         """kaos-lake's ``GET /kaos/v1/dataset-templates`` (layouts and the storage prefix), read once; None if it has none."""
         if self._templates is None:
+            self._no_server()
             try:
                 self._fresh_key()
                 resp = self.session.get(f"{self.base_url}/kaos/v1/dataset-templates", timeout=30,
@@ -362,6 +392,22 @@ class LakeFS:
         return list(self._pages(f"/repositories/{_q(repo)}/tags", {"prefix": prefix} if prefix else None, after))
 
     def tag_commit(self, repo: str, tag: str) -> str:
+        """The commit ``tag`` points at (NotFoundError when there is none).
+
+        In a local run (`kaosctl step run`) the answer is the tags local runs kept on this machine (``create_tag`` on a
+        commit a local run made), and lakeFS is not asked: a step that looks a tag up before it tags its local output
+        finds its own earlier tag, never a tag of the same name that a platform run made. kaos-lib's own reads of
+        dataset versions use ``tag_commit_in_lakefs``."""
+        if localrun.active():
+            kept = localrun.kept_tag(repo, tag)
+            if kept:
+                return kept
+            raise NotFoundError(f"not found (tag {tag} of {repo}): a local run reads only the tags local runs kept on "
+                                "this machine, and there is none of that name", 404)
+        return self.tag_commit_in_lakefs(repo, tag)
+
+    def tag_commit_in_lakefs(self, repo: str, tag: str) -> str:
+        """The commit ``tag`` points at in lakeFS itself, in a local run too."""
         return self._call("GET", f"/repositories/{_q(repo)}/tags/{_q(tag)}",
                           what=f"tag {tag} of {repo}").json()["commit_id"]
 
@@ -375,6 +421,14 @@ class LakeFS:
         return self.commit_info(repo, commit)["id"]
 
     def create_tag(self, repo: str, tag: str, ref: str) -> None:
+        """Tag ``ref`` as ``tag`` (a tag is never moved). In a local run, a tag on a commit that run made is kept on
+        this machine (``kaos_lib.localrun``) and nothing is sent."""
+        if localrun.local_commit(ref):
+            held = localrun.keep_tag(repo, tag, ref)
+            if held is not None:
+                raise LakeFSError(f"create tag {tag} failed: the tag already exists in {repo} on this machine, at "
+                                  f"{held}; a tag is never moved", 409)
+            return
         self._call("POST", f"/repositories/{_q(repo)}/tags", json={"id": tag, "ref": ref},
                    what=f"create tag {tag}")
 
@@ -406,6 +460,8 @@ class LakeFS:
     def copy_object(self, repo: str, branch: str, path: str, src_path: str, src_ref: str) -> None:
         """Put the object ``src_path`` of ``src_ref`` (a commit id pins it) on ``branch`` as ``path``, copied by the
         server inside the repository: the bytes are not sent again."""
+        if localrun.local_commit(src_ref):
+            raise _only_here(f"copy {src_path} to {path}", src_ref)
         self._call("POST", f"/repositories/{_q(repo)}/branches/{_q(branch)}/objects/copy",
                    params={"dest_path": path}, json={"src_path": src_path, "src_ref": src_ref},
                    what=f"copy {src_path} to {path}")

@@ -184,7 +184,7 @@ def default_branch(c: LakeFS, repo: str) -> str:
 
 def _lookup(c: LakeFS, repo: str, name: str) -> Optional[str]:
     """Commit of ``name`` as a branch, then a tag, then a commit id; None when it is none of them."""
-    for find in (c.branch_commit, c.tag_commit, c.commit_id):
+    for find in (c.branch_commit, c.tag_commit_in_lakefs, c.commit_id):
         try:
             return find(repo, name)
         except NotFoundError:
@@ -233,7 +233,7 @@ def _resolve_live(ref: DatasetRef, c: LakeFS) -> str:
 
 def _tag_or_none(c: LakeFS, ref: DatasetRef) -> Optional[str]:
     try:
-        return c.tag_commit(ref.repo, ref.version)
+        return c.tag_commit_in_lakefs(ref.repo, ref.version)
     except NotFoundError:
         return None
 

@@ -62,6 +62,9 @@ def add_commands(sub: argparse._SubParsersAction) -> None:
     sp.add_argument("--python", metavar="INTERPRETER",
                     help="run the step with this existing Python (it must have kaos-lib) instead of building an "
                          "environment: for steps with heavy dependencies")
+    sp.add_argument("--mlflow-local", action="store_true",
+                    help="keep every MLflow write of this run (runs, metrics, artifacts, registered models) on this "
+                         "machine in .kaos/local/mlflow, not in the project's MLflow")
     sp.add_argument("--kaos-lib", metavar="REQUIREMENT|PATH", help=KAOS_LIB_HELP)
     sp.add_argument("--context", metavar="FILE", help=CONTEXT_HELP)
     sp.add_argument("--engine-wheel", metavar="URL#sha256=HEX", help=ENGINE_WHEEL_HELP)

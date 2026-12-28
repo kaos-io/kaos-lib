@@ -20,6 +20,10 @@ The bearer comes from the first link of the chain that has one:
   4. the laptop session of ``kaosctl login`` (the same browser login as for lakeFS), which carries the org
      project's audience when it was made inside an app clone.
 
+A local test of one step with ``kaosctl step run --mlflow-local`` sets ``$KAOS_MLFLOW_LOCAL`` to the folder of a store on
+this machine (``.kaos/local/mlflow``). Then ``mlflow()`` points MLflow at that store, asks no link of the chain and
+selects no auth provider: nothing of the run reaches the project's MLflow, and no login or network is needed.
+
 Project MLflow accepts only tokens whose audience is the organisation's Zitadel project (``OIDC_AUDIENCE``).
 
 The MLflow client (mlflow-skinny) is installed with kaos-lib; ``mlflow`` is imported only when ``mlflow()`` is
@@ -30,6 +34,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import pathlib
+import sys
 import threading
 import time
 from typing import Callable, Optional
@@ -43,6 +49,10 @@ from .errors import AuthError, ConfigError, KaosLibError
 PROVIDER = "zitadel"
 TRACKING_URI_ENV, AUTH_ENV = "MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_AUTH"
 TOKEN_ENV = trackertoken.TOKEN_ENV
+REGISTRY_URI_ENV = "MLFLOW_REGISTRY_URI"
+LOCAL_ENV = "KAOS_MLFLOW_LOCAL"   # set by `kaosctl step run --mlflow-local`: the folder of the store on this machine
+LOCAL_DB = "mlflow.db"
+LOCAL_SCHEMES = ("sqlite:", "file:")
 APP_TOKEN_FILE_ENV = "KAOS_APP_TOKEN_FILE"
 REFRESH_LEEWAY = 120          # seconds before expiry at which a machine-key token is minted again
 DEFAULT_LIFETIME = 300        # assumed lifetime when Zitadel's answer carries no expires_in
@@ -55,6 +65,21 @@ def _import_mlflow():
         raise KaosLibError("kaos_lib.mlflow needs the MLflow client, which kaos-lib installs: "
                            "install kaos-lib again without --no-deps.") from None
     return mlflow
+
+
+def local_store() -> Optional[str]:
+    """The folder of the local store when this step runs with ``kaosctl step run --mlflow-local``, else None."""
+    return os.environ.get(LOCAL_ENV) or None
+
+
+def local_uri(store: str) -> str:
+    """The address of the local store: the one ``kaosctl step run`` put in ``$MLFLOW_TRACKING_URI`` (SQLite, or a
+    folder when the step's Python has no SQLite support for MLflow), else ``mlflow.db`` in the store's folder. An address
+    of a server is never the local store."""
+    uri = os.environ.get(TRACKING_URI_ENV) or ""
+    if uri.startswith(LOCAL_SCHEMES):
+        return uri
+    return "sqlite:///" + (pathlib.Path(store) / LOCAL_DB).as_posix()
 
 
 def _claims(token: str) -> Optional[dict]:
@@ -87,6 +112,9 @@ class TokenSource:
 
     def token(self) -> str:
         """A bearer for project MLflow; AuthError saying what to do when the chain is empty."""
+        if local_store():
+            raise AuthError("this step runs with kaosctl step run --mlflow-local: its MLflow output stays on this "
+                            "machine, so no MLflow credential is used and nothing is sent to the project's MLflow.")
         trackertoken.refresh()
         explicit = self.explicit or os.environ.get(TOKEN_ENV)
         if explicit:
@@ -185,8 +213,22 @@ def mlflow(tracking_uri: Optional[str] = None, token: Optional[str] = None):
     ``.kubecore/dataset-config.yaml`` (a run on your machine); ``token`` is chain link 1. The chain is asked once
     here, so a missing credential fails before any work starts. Sets ``MLFLOW_TRACKING_AUTH=zitadel`` in the
     environment, which child processes inherit.
+
+    With ``kaosctl step run --mlflow-local`` (``$KAOS_MLFLOW_LOCAL``) the local store is used for tracking and the
+    model registry, whatever ``tracking_uri`` says (another address gets one NOTE), and no credential is asked for.
     """
     module = _import_mlflow()
+    store = local_store()
+    if store:
+        uri = local_uri(store)
+        if tracking_uri and tracking_uri != uri:
+            print(f"NOTE: tracking_uri {tracking_uri} is not used: this local run (kaosctl step run --mlflow-local) "
+                  f"keeps its MLflow output on this machine, in {uri}.", file=sys.stderr, flush=True)
+        module.set_tracking_uri(uri)
+        if hasattr(module, "set_registry_uri"):
+            module.set_registry_uri(uri)
+        from mlflow.tracking import MlflowClient
+        return MlflowClient(tracking_uri=uri, registry_uri=uri)
     uri = tracking_uri or os.environ.get(TRACKING_URI_ENV) or config_value("mlflowUrl")
     if not uri:
         raise ConfigError("cannot determine the MLflow tracking URI: pass tracking_uri=, set MLFLOW_TRACKING_URI, "

@@ -28,7 +28,7 @@ from ..errors import KaosLibError
 from ..lint.constants import STEP_KINDS
 from ..lint.matrix import value_problem
 from ..lint.pipeline_reader import UNKNOWN
-from . import dev, envallow, kaoslib, pipeline_engine, pyenv, proc, sample, steps
+from . import dev, envallow, kaoslib, mlflowlocal, pipeline_engine, pyenv, proc, sample, steps
 from .constants import LOCAL_DIR, LOCAL_RUN_ID, OUTPUT_PRINT_CHARS
 from .dev import setup_step
 
@@ -420,11 +420,12 @@ def step_context(root: pathlib.Path, step: steps.StepInfo, params: dict, reads: 
                                  produces=step.produces, upstream=upstream, matrix=matrix)
 
 
-def child_env(work: pathlib.Path, staged: pathlib.Path, context: dict) -> dict:
+def child_env(work: pathlib.Path, staged: pathlib.Path, context: dict,
+              store: "Optional[mlflowlocal.LocalStore]" = None) -> dict:
     """The environment of the step: the allowlist, the step context and where this machine keeps things. Nothing
-    from the platform."""
+    from the platform. With `--mlflow-local` (`store`), also the address of the local MLflow store."""
     return {**envallow.allowed(os.environ), "KAOS_STEP_CONTEXT": lock.wire(context), "KAOS_LOCAL_WORK": str(work),
-            "KAOS_STAGED_ROOT": str(staged), "PYTHONUNBUFFERED": "1"}
+            "KAOS_STAGED_ROOT": str(staged), "PYTHONUNBUFFERED": "1", **(store.env() if store else {})}
 
 
 def print_result(step: steps.StepInfo, work: pathlib.Path, results: pathlib.Path, staged: pathlib.Path,
@@ -520,15 +521,23 @@ def run_step(args) -> int:
     fanned = {s.name: matrix_items(s) for s in steps.discover(root) if s.name in step.needs and s.matrix is not None}
     context = step_context(root, step, params, stage_inputs(step, args, params, staged),
                            upstream_results(step, args, results, fanned), item)
-    services = envallow.platform_services_read(step.path)
+    store = None
+    if getattr(args, "mlflow_local", False):
+        store = mlflowlocal.prepare(local, py, context["experiment"])
+    elif mlflowlocal.uses_mlflow(step.path):
+        print(mlflowlocal.NOTE)
+    env = child_env(work, staged, context, store)
+    services = [s for s in envallow.platform_services_read(step.path) if s not in env]
     if services:
         print(f"NOTE: this step reads {', '.join(services)}, which only the platform sets. Here they are not set (no "
               f"platform secret reaches a local run), so a step that needs one stops with its own error, and one that has a fallback (config, a default) runs on it.")
     print(f"Running {step.name}" + ("" if item is None else f" item {item['index']} of {item['of']} {item['values']}")
           + f": python -m app.entry (run {context['run']}; the step context holds "
           f"{len(lock.wire(context['params']))} characters of composed params: {', '.join(context['params']) or 'no section'})")
-    done = proc.stream([str(py), str(WORKMAP), "app.entry"], env=child_env(work, staged, context), cwd=step.path)
+    done = proc.stream([str(py), str(WORKMAP), "app.entry"], env=env, cwd=step.path)
     print_result(step, work, results, staged, None if item is None else item["index"])
+    if store:
+        print(mlflowlocal.kept_line(store))
     if done.returncode:
         print(f"ERROR: {step.name} exited with code {done.returncode}.", file=sys.stderr)
     else:

@@ -37,7 +37,7 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Optional
 
-from . import handover, lock, record, rundisk, runtime, trackertoken, writer
+from . import handover, localrun, lock, record, rundisk, runtime, trackertoken, writer
 from .errors import AuthError, EmptyDataset, KaosLibError, LockError, NotFoundError, PermissionDenied, StepError
 from .layouts import local
 
@@ -60,7 +60,7 @@ RESERVED_PREFIX = "kaos-"
 RESERVED_FOLDER = ".kaos"                   # the folder at the root of a dataset that the platform keeps for itself
 NAME_MAX = 40
 NAME = re.compile(r"^(?=.{1,%d}$)[a-z0-9]([a-z0-9-]*[a-z0-9])?$" % NAME_MAX)   # step, input and produces names
-LOCAL_WORK_ENV = "KAOS_LOCAL_WORK"          # set by `kaosctl step run`: the folder that stands for /work there; outputs
+LOCAL_WORK_ENV = localrun.LOCAL_WORK_ENV     # set by `kaosctl step run`: the folder that stands for /work there; outputs
                                             # then stay on this machine, under $KAOS_STAGED_ROOT
 
 
