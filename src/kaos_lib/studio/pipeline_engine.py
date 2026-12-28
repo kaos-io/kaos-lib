@@ -293,8 +293,8 @@ def ensure(root: pathlib.Path, pin: EnginePin, uv: Optional[str] = None, get: Op
     wheel = fetch(pin, home, get)
     outcome = pyenv.ensure_env(home / VENV_DIR, f"{wheel}\n", find_python(uv), uv)
     if outcome.status == "failed":
-        raise KaosLibError(f"cannot set up the pipeline engine in {home / VENV_DIR}: {outcome.detail}\n"
-                           + (outcome.output or "")[-1500:])
+        raise KaosLibError(f"cannot set up the pipeline engine in {home / VENV_DIR}: {outcome.note}\n"
+                           + (outcome.log or "")[-1500:])
     if outcome.status != "up-to-date":
         say(f"pipeline engine {pin.version or pin.wheel_name} ready in {ENGINE_DIR}/{VENV_DIR} (from {pin.source})")
     return pyenv.venv_python(home / VENV_DIR)
