@@ -159,7 +159,7 @@ def _keep(s: Sealed) -> None:
     try:
         s.client.create_tag(s.repo, tag, s.commit)
     except LakeFSError as exc:
-        if exc.status != 409 or s.client.tag_commit(s.repo, tag) != s.commit:   # 409: this very commit is kept
+        if exc.status != 409 or s.client.tag_commit_in_lakefs(s.repo, tag) != s.commit:   # 409: this very commit is kept
             raise
     s.tag = tag
 

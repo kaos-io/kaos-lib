@@ -126,6 +126,7 @@ Exit codes and error messages: [When something goes wrong](when-something-goes-w
 | `--profile hera\|yolo` | the schema profile of the settings; the default is read from your app |
 | `--input NAME=FOLDER` | gives an input a folder as it is. Folders alone work offline. A folder already in `.kaos/local/staged/NAME` (for example an earlier step's output) is used where it is: nothing is copied or deleted, only its record is updated |
 | `--input NAME=dataset-x@v1` | downloads a small sample of that version with your own sign-in; `--sample-mb` sets the most |
+| `--mlflow-local` | keeps every MLflow write of the run (runs, metrics, artifacts, registered models) on your machine in `.kaos/local/mlflow`, not in your project's MLflow. No MLflow login is used. A tag a step puts on a local output in the data store stays on your machine too. Without it, a step whose code uses MLflow gets a NOTE |
 | `--python INTERPRETER` | runs the step with a Python you already have, for a step with heavy dependencies; a relative path is taken from the folder you run the command in. When its kaos-lib is not the version `--kaos-lib`, `--context` or your platform names, kaosctl prints a NOTE with the `pip install` command for it, with the same package index a step's environment uses; the step still runs |
 
 A step that needs an earlier step finds that step's last local result. A step that reads the output of a step in `needs=` needs no `--input` for it, as long as that name is not in the step's own `inputs=`.
