@@ -17,7 +17,19 @@ from kaos_lib.studio import envallow, mlflowlocal, run
 
 from test_studio_run import repo  # noqa: F401 - the app fixture of the step-run tests
 
-HAS_SQL = all(importlib.util.find_spec(m) for m in ("sqlalchemy", "alembic"))
+HAS_SQL = all(importlib.util.find_spec(m) for m in ("sqlalchemy", "alembic"))   # in the test extras: CI runs SQLite
+
+OWN_EXPERIMENT_ENTRY = '''import json, os
+from kaos_lib import step
+import mlflow
+step.start()
+mlflow.set_experiment("my-own-name.registration")       # not the experiment kaosctl prepared
+with mlflow.start_run() as active:
+    mlflow.log_text("hello", "notes.txt")
+(step.output("summary") / "seen.json").write_text(json.dumps({"artifacts": active.info.artifact_uri,
+                                                               "cwd": os.getcwd()}))
+step.result()
+'''
 
 MLFLOW_ENTRY = '''import json
 from kaos_lib import step
@@ -123,6 +135,52 @@ def test_with_the_full_mlflow_the_store_is_sqlite_with_artifacts_beside_it(repo,
     assert seen["artifacts"].startswith((store / "artifacts").as_uri())
 
 
+@pytest.mark.skipif(not HAS_SQL, reason="SQLite stores need the full mlflow package (SQLAlchemy, Alembic)")
+def test_an_experiment_the_step_names_itself_keeps_its_artifacts_in_the_store(repo, capsys):
+    """Templates name their own experiments (yolo: names.experiment(...)); their artifacts land in the store too,
+    never in an ./mlruns folder of the step's folder or of the folder the command runs in."""
+    (repo / "steps/data_summary/app/entry.py").write_text(OWN_EXPERIMENT_ENTRY)
+    assert cli.main(["step", "run", "data-summary", str(repo), "--mlflow-local"]) == 0
+    seen = json.loads((repo / ".kaos/local/staged/summary/seen.json").read_text())
+    artifacts = _store(repo) / "artifacts"
+    assert seen["artifacts"].startswith(artifacts.as_uri() + "/")
+    assert [p.relative_to(artifacts).parts[-1] for p in artifacts.rglob("notes.txt")] == ["notes.txt"]
+    assert not list(repo.rglob("mlruns")) and not (pathlib.Path(seen["cwd"]) / "mlruns").exists()
+    assert not pathlib.Path("mlruns").exists()
+
+
+def test_a_store_made_from_scratch_forgets_the_local_lakefs_tags(tmp_path):
+    """A new registry starts again at version 1: a tag kept for the version 1 of the store before must go too."""
+    import sys
+    local = tmp_path / ".kaos/local"
+    (local / "staged").mkdir(parents=True)
+    (local / "lakefs-tags.json").write_text('{"outputs-app": {"model-x-v1": "old"}}')
+    store = mlflowlocal.prepare(local, pathlib.Path(sys.executable), "app")
+    assert not (local / "lakefs-tags.json").exists()
+    db = pathlib.Path(store.uri[len("sqlite:///"):]) if store.uri.startswith("sqlite:") else store.folder / "mlruns"
+    assert db.exists()
+    (local / "lakefs-tags.json").write_text('{"outputs-app": {"model-x-v1": "kept"}}')
+    mlflowlocal.prepare(local, pathlib.Path(sys.executable), "app")      # the same store again: the tags stay
+    assert (local / "lakefs-tags.json").exists()
+
+
+def test_a_failed_preparation_falls_back_to_the_store_the_steps_python_can_open(tmp_path, monkeypatch, capsys):
+    from kaos_lib.studio import proc
+    real = proc.run
+
+    def run_(argv, **kw):
+        if str(argv[1]).endswith("mlflowstore.py"):
+            return proc.Result(1, "", "Traceback ...\nBoom: no store")
+        return real(argv, **kw)
+    monkeypatch.setattr(proc, "run", run_)
+    import sys
+    store = mlflowlocal.prepare(tmp_path / "local", pathlib.Path(sys.executable), "app")
+    expected = "sqlite:" if HAS_SQL else "file:"
+    assert store.uri.startswith(expected) and "Boom: no store" in capsys.readouterr().err
+    monkeypatch.setattr(mlflowlocal, "_has_sql", lambda py: False)
+    assert mlflowlocal.prepare(tmp_path / "other", pathlib.Path(sys.executable), "app").uri.startswith("file:")
+
+
 def test_the_local_store_is_under_the_ignored_local_folder(repo, capsys):
     assert cli.main(["step", "run", "data-summary", str(repo), "--mlflow-local"]) == 0
     assert (repo / ".kaos/local/.gitignore").read_text() == "*\n" and _store(repo).is_dir()
@@ -208,6 +266,15 @@ def fake_mlflow(monkeypatch):
     monkeypatch.setitem(sys.modules, "mlflow", module)
     monkeypatch.setitem(sys.modules, "mlflow.tracking", tracking)
     return calls
+
+
+def test_mlflow_with_the_marker_puts_the_local_address_in_the_environment_for_child_processes(
+        marked, fake_mlflow, monkeypatch, tmp_path):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow.internal")
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", "http://mlflow.internal")
+    uri = kmlflow.mlflow().tracking_uri
+    assert os.environ["MLFLOW_TRACKING_URI"] == os.environ["MLFLOW_REGISTRY_URI"] == uri
+    assert uri.startswith("sqlite:///")
 
 
 def test_mlflow_with_the_marker_uses_the_local_store_and_no_credential(marked, fake_mlflow, capsys):

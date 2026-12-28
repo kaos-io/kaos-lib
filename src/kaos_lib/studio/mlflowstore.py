@@ -16,13 +16,22 @@ import pathlib
 import sys
 import urllib.parse
 
-ARTIFACT_ROOT_ENV = "_MLFLOW_SERVER_ARTIFACT_ROOT"   # MLflow's default artifact root for a database store
+ARTIFACT_ROOT_ENV = "_MLFLOW_SERVER_ARTIFACT_ROOT"   # MLflow's default artifact root for a database store (3.10+)
 
 
 def _has(module):
     try:
         return importlib.util.find_spec(module) is not None
     except (ImportError, ValueError):
+        return False
+
+
+def _installed(name):
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        version(name)
+        return True
+    except PackageNotFoundError:
         return False
 
 
@@ -34,6 +43,11 @@ def main(folder, experiment):
     else:
         uri = (store / "mlruns").as_uri()
     answer = {"uri": uri}
+    try:
+        from importlib.metadata import version
+        answer["mlflow"] = next((version(name) for name in ("mlflow", "mlflow-skinny") if _installed(name)), None)
+    except Exception:  # noqa: BLE001 - the version is only advice
+        pass
     if experiment and _has("mlflow"):
         os.environ.update({"MLFLOW_TRACKING_URI": uri, "MLFLOW_REGISTRY_URI": uri, "MLFLOW_ALLOW_FILE_STORE": "true",
                            ARTIFACT_ROOT_ENV: artifacts.as_uri()})

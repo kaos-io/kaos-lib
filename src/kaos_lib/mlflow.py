@@ -42,7 +42,7 @@ from typing import Callable, Optional
 
 from requests.auth import AuthBase
 
-from . import credentials, trackertoken, zitadel
+from . import credentials, localrun, trackertoken, zitadel
 from .config import config_value, oidc_settings, resolve_endpoint
 from .errors import AuthError, ConfigError, KaosLibError
 
@@ -50,7 +50,7 @@ PROVIDER = "zitadel"
 TRACKING_URI_ENV, AUTH_ENV = "MLFLOW_TRACKING_URI", "MLFLOW_TRACKING_AUTH"
 TOKEN_ENV = trackertoken.TOKEN_ENV
 REGISTRY_URI_ENV = "MLFLOW_REGISTRY_URI"
-LOCAL_ENV = "KAOS_MLFLOW_LOCAL"   # set by `kaosctl step run --mlflow-local`: the folder of the store on this machine
+LOCAL_ENV = localrun.MLFLOW_LOCAL_ENV   # set by `kaosctl step run --mlflow-local`: the folder of the store here
 LOCAL_DB = "mlflow.db"
 LOCAL_SCHEMES = ("sqlite:", "file:")
 APP_TOKEN_FILE_ENV = "KAOS_APP_TOKEN_FILE"
@@ -224,6 +224,7 @@ def mlflow(tracking_uri: Optional[str] = None, token: Optional[str] = None):
         if tracking_uri and tracking_uri != uri:
             print(f"NOTE: tracking_uri {tracking_uri} is not used: this local run (kaosctl step run --mlflow-local) "
                   f"keeps its MLflow output on this machine, in {uri}.", file=sys.stderr, flush=True)
+        os.environ[TRACKING_URI_ENV] = os.environ[REGISTRY_URI_ENV] = uri   # child processes inherit the store
         module.set_tracking_uri(uri)
         if hasattr(module, "set_registry_uri"):
             module.set_registry_uri(uri)

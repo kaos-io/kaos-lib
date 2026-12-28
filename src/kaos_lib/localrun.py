@@ -20,11 +20,23 @@ LOCAL_WORK_ENV = "KAOS_LOCAL_WORK"     # set by `kaosctl step run`: the folder t
 STAGED_ENV = "KAOS_STAGED_ROOT"        # where the inputs and the kept outputs are
 STAGED_MARKER = ".kaos-ready"          # the record beside a staged folder
 TAGS_FILE = "lakefs-tags.json"         # in .kaos/local, beside staged/: {repo: {tag: commit}}
+MLFLOW_LOCAL_ENV = "KAOS_MLFLOW_LOCAL"  # set by `kaosctl step run --mlflow-local`: the folder of the local MLflow store
 
 
 def active() -> bool:
     """True inside a step started by `kaosctl step run`."""
     return bool(os.environ.get(LOCAL_WORK_ENV) and os.environ.get(STAGED_ENV))
+
+
+def mlflow_local() -> bool:
+    """True inside a step started by `kaosctl step run --mlflow-local`."""
+    return active() and bool(os.environ.get(MLFLOW_LOCAL_ENV))
+
+
+def forget_tags(local: pathlib.Path) -> None:
+    """Forget every tag local runs kept (``local`` is ``.kaos/local``): for a model registry made from scratch, whose
+    version 1 is not the version 1 a kept tag was made for."""
+    (pathlib.Path(local) / TAGS_FILE).unlink(missing_ok=True)
 
 
 def local_commit(commit: Optional[str]) -> bool:

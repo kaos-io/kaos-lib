@@ -77,9 +77,22 @@ def test_a_tag_on_a_real_commit_still_goes_to_lakefs(local_run, fake, client):
     assert client.tag_commit_in_lakefs("outputs-myapp", "real") == head
 
 
-def test_a_local_run_never_takes_a_platform_tag_of_the_same_name_for_its_own(local_run, fake, client):
-    """The registration case: a local registry starts again at version 1, and `model-x-v1` may already be a tag a
-    platform run made. The step's check `tag_commit` must not find it, or it would refuse to tag its local output."""
+def test_without_the_local_mlflow_store_a_real_tag_is_read_from_lakefs(local_run, fake, client):
+    """Plain `kaosctl step run`: a tag kept here is answered first, any other tag by lakeFS, as before."""
+    head = client.branch_commit("dataset-default", "main")
+    fake.repos["dataset-default"]["tags"]["v3"] = head
+    assert client.tag_commit("dataset-default", "v3") == head
+    client.create_tag("outputs-myapp", "model-digits-v1", local_run)
+    calls = len(fake.calls)
+    assert client.tag_commit("outputs-myapp", "model-digits-v1") == local_run and len(fake.calls) == calls
+
+
+def test_with_the_local_mlflow_store_a_platform_tag_of_the_same_name_is_never_taken_for_its_own(
+        local_run, fake, client, monkeypatch, tmp_path):
+    """The registration case with --mlflow-local: the local registry starts again at version 1, and `model-x-v1` may
+    already be a tag a platform run made. The step's check `tag_commit` must not find it, or it would refuse to tag its
+    local output. So with the local store only the tags kept here are read."""
+    monkeypatch.setenv("KAOS_MLFLOW_LOCAL", str(tmp_path / ".kaos/local/mlflow"))
     head = client.branch_commit("outputs-myapp", "main")
     fake.repos["outputs-myapp"]["tags"]["model-digits-v1"] = head
     with pytest.raises(NotFoundError, match="local run"):
@@ -118,12 +131,21 @@ def test_connect_in_a_local_run_needs_no_login_for_the_local_tags(local_run, mon
     """No `kaosctl login`, no lakeFS address: the local-only operations still work; a request names what is missing."""
     monkeypatch.chdir(tmp_path)
     lake = LakeFS.connect()
-    with pytest.raises(NotFoundError):
+    with pytest.raises(NotFoundError, match="kaosctl login|lakeFS URL"):
         lake.tag_commit("outputs-myapp", "model-digits-v1")
     lake.create_tag("outputs-myapp", "model-digits-v1", local_run)
     assert lake.tag_commit("outputs-myapp", "model-digits-v1") == local_run
     with pytest.raises(KaosLibError, match="lakeFS URL|kaosctl login"):
         lake.repositories()
+
+
+def test_forgetting_the_kept_tags_empties_the_record(local_run, client, tmp_path):
+    client.create_tag("outputs-myapp", "model-digits-v1", local_run)
+    localrun.forget_tags(tmp_path / ".kaos/local")
+    assert not (tmp_path / ".kaos/local/lakefs-tags.json").exists()
+    with pytest.raises(NotFoundError):
+        client.tag_commit("outputs-myapp", "model-digits-v1")
+    localrun.forget_tags(tmp_path / ".kaos/local")                 # nothing to forget is fine
 
 
 def test_connect_outside_a_local_run_still_fails_at_once(monkeypatch, tmp_path):

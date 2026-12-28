@@ -16,6 +16,7 @@ import pathlib
 import sys
 from dataclasses import dataclass
 
+from .. import localrun
 from ..mlflow import LOCAL_ENV as MARKER_ENV
 from . import envallow, proc
 from .constants import LOCAL_DIR
@@ -25,6 +26,10 @@ ARTIFACTS_DIR = "artifacts"
 PREPARE = pathlib.Path(__file__).with_name("mlflowstore.py")
 PREPARE_TIMEOUT_SECONDS = 300        # the first run creates the database tables
 SCAN_MAX_FILES = 300
+# MLflow takes the default artifact root of a SQLite store from `_MLFLOW_SERVER_ARTIFACT_ROOT` since 3.10; before, an
+# experiment the step creates under another name than the prepared one keeps its artifacts in ./mlruns of the step's
+# folder (a WARNING says so). MLflow offers no other way to set it without a server.
+ARTIFACT_ROOT_SINCE = (3, 10)
 
 NOTE = ("NOTE: MLflow writes from this step go to the project's MLflow. Add --mlflow-local to keep them on this "
         "machine.")
@@ -39,19 +44,32 @@ class LocalStore:
     def env(self) -> dict:
         """What the step's environment gets so that every MLflow write of it lands in the store."""
         env = {"MLFLOW_TRACKING_URI": self.uri, "MLFLOW_REGISTRY_URI": self.uri, MARKER_ENV: str(self.folder),
-               # where MLflow puts the artifacts of an experiment the step creates itself (a database store)
+               # where MLflow puts the artifacts of an experiment the step creates itself (a database store, MLflow 3.10+)
                "_MLFLOW_SERVER_ARTIFACT_ROOT": (self.folder / ARTIFACTS_DIR).as_uri()}
         if self.uri.startswith("file:"):
             env["MLFLOW_ALLOW_FILE_STORE"] = "true"      # MLflow 3 refuses a folder store unless asked
         return env
 
 
+def _has_sql(py: pathlib.Path) -> bool:
+    """Whether the step's Python can open a SQLite store (SQLAlchemy and Alembic, as the full `mlflow` brings)."""
+    return proc.run([str(py), "-c", "import sqlalchemy, alembic"], timeout=60).ok
+
+
+def _version(text: str) -> tuple:
+    try:
+        return tuple(int(part) for part in text.split(".")[:2])
+    except ValueError:
+        return ()
+
+
 def prepare(local: pathlib.Path, py: pathlib.Path, experiment: str) -> LocalStore:
     """Make the store in `local/mlflow` and create the step context's experiment there, with the step's Python.
     A failure of that is one WARNING: the step still runs against the store."""
     folder = (pathlib.Path(local) / STORE_DIR).resolve()
+    if not (folder / "mlflow.db").exists() and not (folder / "mlruns").exists():
+        localrun.forget_tags(pathlib.Path(local))       # a new registry: its version 1 is not the one a kept tag names
     (folder / ARTIFACTS_DIR).mkdir(parents=True, exist_ok=True)
-    default = "sqlite:///" + (folder / "mlflow.db").as_posix()
     done = proc.run([str(py), str(PREPARE), str(folder), experiment or ""],
                     env={**envallow.allowed(os.environ), "PYTHONUNBUFFERED": "1"}, cwd=folder,
                     timeout=PREPARE_TIMEOUT_SECONDS)
@@ -61,9 +79,15 @@ def prepare(local: pathlib.Path, py: pathlib.Path, experiment: str) -> LocalStor
         answer = {}
     if not isinstance(answer, dict) or not answer.get("uri"):
         reason = (done.stderr or done.stdout).strip().splitlines()[-1:] or [f"exit code {done.returncode}"]
+        default = ("sqlite:///" + (folder / "mlflow.db").as_posix()) if _has_sql(py) else (folder / "mlruns").as_uri()
         print(f"WARNING: the local MLflow store could not be prepared ({reason[0]}); the step uses {default}.",
               file=sys.stderr)
         return LocalStore(folder, default)
+    version = _version(str(answer.get("mlflow") or ""))
+    if answer["uri"].startswith("sqlite:") and version and version < ARTIFACT_ROOT_SINCE:
+        print(f"WARNING: MLflow {answer['mlflow']} in the step's Python keeps the artifacts of an experiment the step "
+              f"names itself in ./mlruns of the step's folder; only the experiment {experiment} keeps them in "
+              f"{LOCAL_DIR}/{STORE_DIR}. MLflow 3.10 or later keeps all of them there.", file=sys.stderr)
     if answer.get("error"):
         print(f"WARNING: the experiment {experiment} could not be created in the local MLflow store "
               f"({answer['error']}); the step creates it itself.", file=sys.stderr)

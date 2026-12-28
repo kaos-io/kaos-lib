@@ -394,16 +394,22 @@ class LakeFS:
     def tag_commit(self, repo: str, tag: str) -> str:
         """The commit ``tag`` points at (NotFoundError when there is none).
 
-        In a local run (`kaosctl step run`) the answer is the tags local runs kept on this machine (``create_tag`` on a
-        commit a local run made), and lakeFS is not asked: a step that looks a tag up before it tags its local output
-        finds its own earlier tag, never a tag of the same name that a platform run made. kaos-lib's own reads of
-        dataset versions use ``tag_commit_in_lakefs``."""
+        In a local run (`kaosctl step run`) a tag kept on this machine (``create_tag`` on a commit a local run made) is
+        answered first; any other tag is asked of lakeFS as before. With ``--mlflow-local`` only the kept tags are
+        read: that run's model registry starts again at version 1, and a step that looks up ``model-x-v1`` before it
+        tags its local output must find its own earlier tag, never one a platform run made. A local run with no lakeFS
+        address or login has no other tag either. kaos-lib's own reads of dataset versions use
+        ``tag_commit_in_lakefs``."""
         if localrun.active():
             kept = localrun.kept_tag(repo, tag)
             if kept:
                 return kept
-            raise NotFoundError(f"not found (tag {tag} of {repo}): a local run reads only the tags local runs kept on "
-                                "this machine, and there is none of that name", 404)
+            if localrun.mlflow_local():
+                raise NotFoundError(f"not found (tag {tag} of {repo}): a local run with --mlflow-local reads only the "
+                                    "tags local runs kept on this machine, and there is none of that name", 404)
+            if self._unreachable is not None:
+                raise NotFoundError(f"not found (tag {tag} of {repo}): no such tag was kept on this machine, and "
+                                    f"lakeFS is not asked ({self._unreachable})", 404)
         return self.tag_commit_in_lakefs(repo, tag)
 
     def tag_commit_in_lakefs(self, repo: str, tag: str) -> str:
